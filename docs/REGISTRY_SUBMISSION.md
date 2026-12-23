@@ -14,38 +14,35 @@ Verify the wheel includes `deerflow_extension_boost/deerflow-extension.json`:
 python -c "import zipfile, glob; z = zipfile.ZipFile(glob.glob('dist/*.whl')[0]); print([n for n in z.namelist() if 'deerflow-extension.json' in n])"
 ```
 
-## 2. Publish to PyPI
+## 2. Publish to PyPI (Org-Managed `release.yml`)
 
-```powershell
-# Install twine in your venv or publish via PyPI Trusted Publishing (GitHub Actions OIDC)
-pip install twine
-twine upload dist/*
+Releases are published automatically via `.github/workflows/release.yml` (PyPI OIDC Trusted Publishing + GitHub Release) when pushing a signed/annotated `v<version>` tag on `main` matching `project.version` in `pyproject.toml`:
+
+```bash
+git tag -a v0.1.0 -m "Release v0.1.0"
+git push origin v0.1.0
 ```
 
-## 3. Submit Official Extension Proposal Issue
+## 3. Official Extension Proposal Issue
 
-Open an issue at `bytedance/deer-flow` using the prepared text in [`docs/EXTENSION_PROPOSAL.md`](./EXTENSION_PROPOSAL.md):
-
-```powershell
-gh issue create --repo bytedance/deer-flow --title "[extension] deerflow-extension-boost — Structured 5-phase governance, write-gate middleware & independent critic review" --body-file docs/EXTENSION_PROPOSAL.md
-```
+Tracked at [bytedance/deer-flow#9672](https://github.com/bytedance/deer-flow/issues/9672) (archived draft in [`docs/EXTENSION_PROPOSAL.md`](./EXTENSION_PROPOSAL.md)).
 
 ## 4. Submit Entry to `deer-flow/deer-flow-registry`
 
-Fork `https://github.com/deer-flow/deer-flow-registry` and add `catalog/extensions/jiuyueQ--deerflow-extension-boost.json`:
+Fork `https://github.com/deer-flow/deer-flow-registry` and add `catalog/extensions/deer-flow--deerflow-extension-boost.json`:
 
 ```json
 {
-  "id": "jiuyueQ/deerflow-extension-boost",
-  "repository_url": "https://github.com/jiuyueQ/deerflow-extension-boost",
-  "issues_url": "https://github.com/jiuyueQ/deerflow-extension-boost/issues",
+  "id": "deer-flow/deerflow-extension-boost",
+  "repository_url": "https://github.com/deer-flow/deerflow-extension-boost",
+  "issues_url": "https://github.com/deer-flow/deerflow-extension-boost/issues",
   "distribution": {
     "type": "pypi",
     "package": "deerflow-extension-boost"
   },
   "documentation": {
     "manifest_path": "deerflow_extension_boost/deerflow-extension.json",
-    "docs_url": "https://github.com/jiuyueQ/deerflow-extension-boost#readme"
+    "docs_url": "https://github.com/deer-flow/deerflow-extension-boost#readme"
   },
   "support": {
     "level": "community-listed",

@@ -1,6 +1,6 @@
 # deerflow-extension-boost 开发与维护约定
 
-本项目为面向真实 DeerFlow 2.x 用户的独立 Python 扩展包，开发与维护严格遵循工作区根目录规范：[生产级软件开发规范.md](file:///D:/work/生产级软件开发规范.md)。
+本项目为面向真实 DeerFlow 2.x 用户的独立 Python 扩展包，托管于 `deer-flow/deerflow-extension-boost`。开发与维护应遵循本仓库规格、测试、静态检查及 DeerFlow 公开扩展契约。
 
 ## 1. 权威规格与设计路径
 
@@ -32,7 +32,7 @@ python -m venv .venv
 
 ## 4. 发布审批与恢复入口
 
-- 发布渠道：独立 GitHub 仓库 (`jiuyueQ/deerflow-extension-boost`) → PyPI (`deerflow-extension-boost`) → `bytedance/deer-flow` Extension Proposal Issue → `deer-flow/deer-flow-registry` Marketplace PR。
+- 发布渠道：官方扩展仓库 (`deer-flow/deerflow-extension-boost`) → 通过 `v*` tag 触发组织 `release.yml`（OIDC Trusted Publishing）自动发布 PyPI (`deerflow-extension-boost`) 与 GitHub Release → `deer-flow/deer-flow-registry` Marketplace PR。
 - 紧急止损与恢复：
   1. 部署侧：在扩展配置中设置 `enforcement: "off"` 或 `enabled: false` 并重启 Gateway。
   2. 发布侧：在 PyPI yank 问题版本并发布修复版本，供用户 `make extension-upgrade` 升级。

@@ -20,9 +20,9 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/jiuyueQ/deerflow-extension-boost"
-Repository = "https://github.com/jiuyueQ/deerflow-extension-boost"
-Issues = "https://github.com/jiuyueQ/deerflow-extension-boost/issues"
+Homepage = "https://github.com/deer-flow/deerflow-extension-boost"
+Repository = "https://github.com/deer-flow/deerflow-extension-boost"
+Issues = "https://github.com/deer-flow/deerflow-extension-boost/issues"
 
 [project.entry-points."deerflow.extensions"]
 boost = "deerflow_extension_boost:install"
