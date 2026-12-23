@@ -1,7 +1,6 @@
-# Official DeerFlow Extension Proposal Draft
+# Official DeerFlow Extension Proposal
 
-Copy these fields directly into:
-https://github.com/bytedance/deer-flow/issues/new?template=extension-proposal.yml
+Submitted and tracked at: https://github.com/bytedance/deer-flow/issues/9672
 
 ---
 
@@ -62,15 +61,15 @@ While the DeerFlow Registry already has strong extensions for team orchestration
 
 ### Repository hosting
 ```text
-I will host it independently (open to migrating under the deer-flow organization if the maintainers prefer)
+Yes, I would like a repository under deer-flow
 ```
 
 ### Maintainers and support
 ```markdown
-I (`@jiuyueQ`) will actively maintain the extension, respond to issues/PRs, and track `deerflow-extension-api` compatibility updates. Full unit tests, host-contract integration tests (`TestRegistry`), ruff linting, and GitHub Actions CI are already set up in the repository.
+I (`@jiuyueQ`) will actively maintain the extension, respond to issues/PRs, and track `deerflow-extension-api` compatibility updates. Full unit tests, host-contract integration tests, ruff linting, and DeerFlow organization shared CI/release workflows are configured in the repository.
 ```
 
 ### Existing repository or prototype
 ```text
-https://github.com/jiuyueQ/deerflow-extension-boost
+https://github.com/deer-flow/deerflow-extension-boost
 ```
