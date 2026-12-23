@@ -1,6 +1,6 @@
 # deerflow-extension-boost
 
-[![CI](https://github.com/jiuyueQ/deerflow-extension-boost/actions/workflows/ci.yml/badge.svg)](https://github.com/jiuyueQ/deerflow-extension-boost/actions/workflows/ci.yml)
+[![CI](https://github.com/deer-flow/deerflow-extension-boost/actions/workflows/ci.yml/badge.svg)](https://github.com/deer-flow/deerflow-extension-boost/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
 Structured **deep thinking**, **strategic planning**, **independent multi-perspective critic review**, and **strict verification gates** for [DeerFlow](https://github.com/bytedance/deer-flow) 2.x, built strictly against the public `deerflow-extension-api` contract (zero private host imports).

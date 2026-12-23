@@ -32,20 +32,20 @@ gh issue create --repo bytedance/deer-flow --title "[extension] deerflow-extensi
 
 ## 4. Submit Entry to `deer-flow/deer-flow-registry`
 
-Fork `https://github.com/deer-flow/deer-flow-registry` and add `catalog/extensions/jiuyueQ--deerflow-extension-boost.json`:
+Fork `https://github.com/deer-flow/deer-flow-registry` and add `catalog/extensions/deer-flow--deerflow-extension-boost.json`:
 
 ```json
 {
-  "id": "jiuyueQ/deerflow-extension-boost",
-  "repository_url": "https://github.com/jiuyueQ/deerflow-extension-boost",
-  "issues_url": "https://github.com/jiuyueQ/deerflow-extension-boost/issues",
+  "id": "deer-flow/deerflow-extension-boost",
+  "repository_url": "https://github.com/deer-flow/deerflow-extension-boost",
+  "issues_url": "https://github.com/deer-flow/deerflow-extension-boost/issues",
   "distribution": {
     "type": "pypi",
     "package": "deerflow-extension-boost"
   },
   "documentation": {
     "manifest_path": "deerflow_extension_boost/deerflow-extension.json",
-    "docs_url": "https://github.com/jiuyueQ/deerflow-extension-boost#readme"
+    "docs_url": "https://github.com/deer-flow/deerflow-extension-boost#readme"
   },
   "support": {
     "level": "community-listed",

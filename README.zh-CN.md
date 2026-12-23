@@ -1,6 +1,6 @@
 # deerflow-extension-boost
 
-[![CI](https://github.com/jiuyueQ/deerflow-extension-boost/actions/workflows/ci.yml/badge.svg)](https://github.com/jiuyueQ/deerflow-extension-boost/actions/workflows/ci.yml)
+[![CI](https://github.com/deer-flow/deerflow-extension-boost/actions/workflows/ci.yml/badge.svg)](https://github.com/deer-flow/deerflow-extension-boost/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
 面向 [DeerFlow](https://github.com/bytedance/deer-flow) 2.x 的**结构化深度思考、多视角独立 Critic 审查与严格验证门禁**治理扩展（严格遵循公开契约 `deerflow-extension-api`，零私有宿主导入）。

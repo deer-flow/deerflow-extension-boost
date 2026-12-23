@@ -3,7 +3,7 @@
   "id": "community.boost",
   "category": "governance",
   "icon": "shield",
-  "docs_url": "https://github.com/jiuyueQ/deerflow-extension-boost#readme",
+  "docs_url": "https://github.com/deer-flow/deerflow-extension-boost#readme",
   "locales": {
     "en-US": {
       "title": "Boost Governance Gate",
