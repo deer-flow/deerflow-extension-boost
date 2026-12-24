@@ -2,7 +2,7 @@
   "schema_version": 1,
   "id": "community.boost",
   "category": "governance",
-  "icon": "shield",
+  "icon": "shield-alert",
   "docs_url": "https://github.com/deer-flow/deerflow-extension-boost#readme",
   "locales": {
     "en-US": {
