@@ -1,11 +1,19 @@
 """Deterministic fail-closed shell command read/write classifier for Boost write gates.
 
+Security boundary note:
+This classifier is a phase-governance policy guardrail, NOT an OS or container
+isolation boundary. Always pair it with DeerFlow's host sandbox for filesystem
+and process isolation.
+
 Design principles:
 1. Fail-closed by default: unknown binaries, unparseable quoting, command substitution,
-   output redirections to files, and arbitrary script execution are classified as non-readonly.
+   output redirections to files, combined/attached write flags, and arbitrary code
+   execution are classified as non-readonly.
 2. Compound commands (pipelines, chains `&&`, `||`, `;`, newlines) are read-only ONLY if
    every individual segment is proven read-only.
-3. Zero external dependencies (Python stdlib only), so the policy engine stays portable
+3. Literal separators inside quoted arguments (`rg 'a;b'`, `grep 'foo|bar'`, `grep '>'`)
+   are preserved as data rather than treated as shell operators or redirections.
+4. Zero external dependencies (Python stdlib only), so the policy engine stays portable
    across DeerFlow, OpenCode, MCP, OpenHands, and LangGraph adapters.
 """
 
@@ -35,10 +43,11 @@ _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 # Benign wrapper prefixes that forward execution to the next token without writing files.
 _BENIGN_WRAPPERS: frozenset[str] = frozenset({"command", "time"})
 
-# Commands that are strictly read-only inspection / formatting / text-processing utilities
-# (when not combined with file redirections, which are caught before per-command checks).
-# Tools with code-execution flags (`rg --pre`, `fd -x`) or arbitrary project code execution
-# (`pytest`, `mypy`, etc.) are intentionally excluded and handled explicitly below.
+# Commands that are strictly read-only stdout inspection / text-processing utilities
+# with no file-output or external-command-execution flags (when not combined with
+# shell redirections, which are rejected before per-command checks).
+# Tools with write/exec flags (`rg --pre`, `fd -x`, `xxd in out`, `sed`, `sort`, `less`)
+# or arbitrary project code execution (`pytest`, `mypy`, etc.) are intentionally excluded.
 _ALWAYS_READONLY_COMMANDS: frozenset[str] = frozenset(
     {
         "ls",
@@ -51,8 +60,6 @@ _ALWAYS_READONLY_COMMANDS: frozenset[str] = frozenset(
         "grep",
         "egrep",
         "fgrep",
-        "ag",
-        "ack",
         "tree",
         "stat",
         "file",
@@ -95,11 +102,8 @@ _ALWAYS_READONLY_COMMANDS: frozenset[str] = frozenset(
         "rev",
         "strings",
         "hexdump",
-        "xxd",
         "od",
         "bat",
-        "less",
-        "more",
     }
 )
 
@@ -457,26 +461,64 @@ def _split_compound_segments(raw: str) -> list[str]:
     return segments
 
 
-def _strip_safe_redirection_tokens(tokens: list[str]) -> list[str]:
-    """Drop benign fd redirections (`2>&1`, `1>&2`, `2>/dev/null`, `>/dev/null`) from tokens."""
-    cleaned: list[str] = []
-    skip_next = False
-    for tok in tokens:
-        if skip_next:
-            skip_next = False
+def _strip_unquoted_safe_redirections(segment: str) -> str:
+    """Remove only UNQUOTED benign fd redirections (`2>&1`, `>/dev/null`) while preserving quoted literals."""
+    out: list[str] = []
+    in_single = False
+    in_double = False
+    escaped = False
+    idx = 0
+    length = len(segment)
+
+    while idx < length:
+        ch = segment[idx]
+        if escaped:
+            out.append(ch)
+            escaped = False
+            idx += 1
             continue
-        if re.fullmatch(r"(?:[012&])?>&[12]", tok) or re.fullmatch(r"(?:[012&])?>>?/dev/null", tok):
+        if ch == "\\" and not in_single:
+            out.append(ch)
+            escaped = True
+            idx += 1
             continue
-        if re.fullmatch(r"(?:[012&])?>>?", tok):
-            skip_next = True
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            out.append(ch)
+            idx += 1
             continue
-        cleaned.append(tok)
-    return cleaned
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            out.append(ch)
+            idx += 1
+            continue
+
+        if not in_single and not in_double:
+            # Check fd-prefixed safe redirection at token boundary (e.g. `2>&1`, `2>/dev/null`, `&>/dev/null`).
+            if ch in ("0", "1", "2", "&") and (idx == 0 or segment[idx - 1].isspace()):
+                if idx + 1 < length and segment[idx + 1] == ">":
+                    end = _match_safe_redirection(segment, idx + 1)
+                    if end is not None:
+                        out.append(" ")
+                        idx = end
+                        continue
+            if ch == ">":
+                end = _match_safe_redirection(segment, idx)
+                if end is not None:
+                    out.append(" ")
+                    idx = end
+                    continue
+
+        out.append(ch)
+        idx += 1
+
+    return "".join(out).strip()
 
 
 def _classify_single_segment(segment: str) -> ShellClassification:
+    cleaned_segment = _strip_unquoted_safe_redirections(segment)
     try:
-        tokens = shlex.split(segment, posix=True)
+        tokens = shlex.split(cleaned_segment, posix=True)
     except ValueError:
         return ShellClassification(
             readonly=False,
@@ -484,8 +526,6 @@ def _classify_single_segment(segment: str) -> ShellClassification:
             reason=f"Could not parse shell segment safely: {segment!r}",
             matched_rule="shell.parse_error",
         )
-
-    tokens = _strip_safe_redirection_tokens(tokens)
 
     # Strip leading KEY=VALUE environment assignments and benign wrapper commands.
     while tokens:
@@ -567,14 +607,10 @@ def _classify_single_segment(segment: str) -> ShellClassification:
         return _classify_fd(cmd, args)
 
     if cmd == "sort":
-        if any(a in ("-o", "--output") or a.startswith("--output=") for a in args):
-            return ShellClassification(
-                readonly=False,
-                category="write",
-                reason="`sort -o/--output` writes to a file and is blocked before 'execute'.",
-                matched_rule="shell.write_cmd.sort_output",
-            )
-        return ShellClassification(True, "readonly", "Read-only `sort` allowed.", "shell.readonly.sort")
+        return _classify_sort(args)
+
+    if cmd == "xxd":
+        return _classify_xxd(args)
 
     if cmd == "find":
         for a in args:
@@ -674,39 +710,237 @@ def _basename_cmd(token: str) -> str:
     return clean
 
 
-def _classify_sed(args: list[str]) -> ShellClassification:
+def _classify_sort(args: list[str]) -> ShellClassification:
     for a in args:
-        if a == "-i" or a.startswith("-i") or a == "--in-place" or a.startswith("--in-place="):
+        if a == "--":
+            break
+        if a in ("--output", "--compress-program") or a.startswith(("--output=", "--compress-program=")):
+            rule = "shell.write_cmd.sort_exec" if a.startswith("--compress") else "shell.write_cmd.sort_output"
             return ShellClassification(
                 False,
                 "write",
-                "`sed -i` edits files in place and is blocked before 'execute'.",
-                "shell.write.sed_inplace",
+                f"`sort {a}` writes files or executes an external compressor and is blocked before 'execute'.",
+                rule,
             )
-        if a in ("-f", "--file"):
+        if a.startswith("-") and not a.startswith("--") and "o" in a[1:]:
+            return ShellClassification(
+                False,
+                "write",
+                f"`sort {a}` writes to an output file (`-o`) and is blocked before 'execute'.",
+                "shell.write_cmd.sort_output",
+            )
+    return ShellClassification(True, "readonly", "Read-only `sort` allowed.", "shell.readonly.sort")
+
+
+def _classify_xxd(args: list[str]) -> ShellClassification:
+    # `xxd` writes to disk when given `-r` (revert) or a 2nd positional output file (`xxd in out`).
+    value_flags = {"-c", "-cols", "-g", "-groupsize", "-l", "-len", "-o", "-s", "-seek", "-n", "-name"}
+    positionals = 0
+    idx = 0
+    after_double_dash = False
+    while idx < len(args):
+        tok = args[idx]
+        idx += 1
+        if after_double_dash:
+            positionals += 1
+            continue
+        if tok == "--":
+            after_double_dash = True
+            continue
+        if tok in ("-r", "-revert", "--revert") or (
+            tok.startswith("-") and not tok.startswith("--") and "r" in tok[1:]
+        ):
+            return ShellClassification(
+                False,
+                "write",
+                "`xxd -r` reverts hex dumps into binary output and is blocked before 'execute'.",
+                "shell.write.xxd_revert",
+            )
+        if tok.startswith("-"):
+            if tok in value_flags and idx < len(args):
+                idx += 1
+            continue
+        positionals += 1
+        if positionals > 1:
+            return ShellClassification(
+                False,
+                "write",
+                "`xxd <infile> <outfile>` writes to `<outfile>` and is blocked before 'execute'.",
+                "shell.write.xxd_output",
+            )
+    return ShellClassification(True, "readonly", "Read-only `xxd` stdout dump allowed.", "shell.readonly.xxd")
+
+
+def _classify_sed(args: list[str]) -> ShellClassification:
+    # Only allow provably read-only sed flags and safe print/substitution expressions.
+    safe_long_flags = {"--quiet", "--silent", "--regexp-extended", "--expression"}
+    expressions: list[str] = []
+    idx = 0
+    has_expr_flag = False
+    while idx < len(args):
+        tok = args[idx]
+        if tok == "--":
+            idx += 1
+            break
+        if not tok.startswith("-") or tok == "-":
+            break
+        if tok.startswith("--"):
+            if tok == "--in-place" or tok.startswith("--in-place="):
+                return ShellClassification(
+                    False,
+                    "write",
+                    "`sed --in-place` edits files in place and is blocked before 'execute'.",
+                    "shell.write.sed_inplace",
+                )
+            if tok == "--file" or tok.startswith("--file="):
+                return ShellClassification(
+                    False,
+                    "ambiguous",
+                    "`sed --file` script file cannot be statically verified as read-only.",
+                    "shell.ambiguous.sed_file",
+                )
+            if tok == "--expression":
+                if idx + 1 >= len(args):
+                    return ShellClassification(
+                        False, "ambiguous", "`sed --expression` missing script.", "shell.ambiguous.sed_expr"
+                    )
+                expressions.append(args[idx + 1])
+                has_expr_flag = True
+                idx += 2
+                continue
+            if tok.startswith("--expression="):
+                expressions.append(tok.split("=", 1)[1])
+                has_expr_flag = True
+                idx += 1
+                continue
+            if tok in safe_long_flags:
+                idx += 1
+                continue
             return ShellClassification(
                 False,
                 "ambiguous",
-                "`sed -f` script file cannot be statically verified as read-only.",
+                f"Unrecognized `sed` flag {tok!r} is denied fail-closed before 'execute'.",
+                "shell.ambiguous.sed_flag",
+            )
+
+        # Short option cluster (e.g. `-n`, `-ni`, `-En`, `-e`, `-f`).
+        cluster = tok[1:]
+        if "i" in cluster:
+            return ShellClassification(
+                False,
+                "write",
+                f"`sed {tok}` edits files in place (`-i`) and is blocked before 'execute'.",
+                "shell.write.sed_inplace",
+            )
+        if "f" in cluster:
+            return ShellClassification(
+                False,
+                "ambiguous",
+                f"`sed {tok}` loads an external script (`-f`) and cannot be verified read-only.",
                 "shell.ambiguous.sed_file",
             )
-    # Reject sed write/execute script verbs (`w file`, `e`) inside expressions.
-    joined = " ".join(args)
-    if re.search(r"(?:^|[;\s])(?:w\s+\S|e(?:\s|$))", joined):
-        return ShellClassification(
-            False, "write", "`sed` write/execute expression is blocked before 'execute'.", "shell.write.sed_expr"
-        )
+        if "e" in cluster:
+            e_pos = cluster.index("e")
+            before_e = cluster[:e_pos]
+            if any(ch not in ("n", "E", "r") for ch in before_e):
+                return ShellClassification(
+                    False, "ambiguous", f"Unsupported `sed` flag cluster {tok!r}.", "shell.ambiguous.sed_flag"
+                )
+            attached = cluster[e_pos + 1 :]
+            if attached:
+                expressions.append(attached)
+                idx += 1
+            else:
+                if idx + 1 >= len(args):
+                    return ShellClassification(
+                        False, "ambiguous", "`sed -e` missing expression.", "shell.ambiguous.sed_expr"
+                    )
+                expressions.append(args[idx + 1])
+                idx += 2
+            has_expr_flag = True
+            continue
+        if any(ch not in ("n", "E", "r") for ch in cluster):
+            return ShellClassification(
+                False,
+                "ambiguous",
+                f"Unsupported `sed` flag cluster {tok!r} is denied fail-closed before 'execute'.",
+                "shell.ambiguous.sed_flag",
+            )
+        idx += 1
+
+    if not has_expr_flag:
+        if idx >= len(args):
+            return ShellClassification(False, "ambiguous", "Bare `sed` without expression.", "shell.ambiguous.sed_expr")
+        expressions.append(args[idx])
+
+    for expr in expressions:
+        if not _is_safe_readonly_sed_script(expr):
+            return ShellClassification(
+                False,
+                "write",
+                "`sed` expression is not in the provably read-only subset (`p`/`q`/`d` or pure `s///`) "
+                "and is blocked before 'execute'.",
+                "shell.write.sed_expr",
+            )
     return ShellClassification(True, "readonly", "Read-only `sed` allowed.", "shell.readonly.sed")
+
+
+def _is_safe_readonly_sed_script(script: str) -> bool:
+    """Allow only provably read-only sed commands: address print/quit/delete or pure `s` without `w`/`e`."""
+    commands = [part.strip() for part in re.split(r"[;\n]+", script) if part.strip()]
+    if not commands:
+        return False
+    addr_cmd_re = re.compile(
+        r"^(?:(?:\d+|\$|/(?:\\.|[^/])+/)?(?:,(?:\d+|\$|/(?:\\.|[^/])+/))?)?\s*!?\s*[pqd=l]$"
+    )
+    for cmd in commands:
+        if addr_cmd_re.match(cmd):
+            continue
+        if _is_safe_sed_substitute(cmd):
+            continue
+        return False
+    return True
+
+
+def _is_safe_sed_substitute(cmd: str) -> bool:
+    # Optional leading address before `s<delim>...<delim>...<delim>[flags]`.
+    m = re.match(r"^(?:(?:\d+|\$|/(?:\\.|[^/])+/)?(?:,(?:\d+|\$|/(?:\\.|[^/])+/))?)?\s*s(.)(.*)$", cmd)
+    if not m:
+        return False
+    delim = m.group(1)
+    rest = m.group(2)
+    if delim.isspace() or delim == "\\":
+        return False
+    # Locate the 2nd and 3rd unescaped delimiters to isolate trailing flags.
+    seps: list[int] = []
+    escaped = False
+    for idx, ch in enumerate(rest):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if ch == delim:
+            seps.append(idx)
+            if len(seps) == 2:
+                break
+    if len(seps) != 2:
+        return False
+    flags = rest[seps[1] + 1 :].strip()
+    return bool(re.fullmatch(r"[giIp0-9]*", flags))
 
 
 def _classify_awk(cmd: str, args: list[str]) -> ShellClassification:
     for a in args:
-        if a in ("-i", "--include", "-f", "--file") or a.startswith("--include="):
+        if a in ("-i", "--include", "-f", "--file") or a.startswith(("--include=", "--file=", "-i", "-f")):
             return ShellClassification(
                 False, "write", f"`{cmd} {a}` can mutate files or load external scripts.", f"shell.write.{cmd}"
             )
+    # Strip double-quoted string literals inside awk program text before checking for redirections/pipes.
     joined = " ".join(args)
-    if any(danger in joined for danger in ("system(", "getline", ">", "|")):
+    unquoted = re.sub(r'"(?:\\.|[^"\\])*"', '""', joined)
+    if any(danger in unquoted for danger in ("system(", "getline", ">", "|")):
         return ShellClassification(
             False, "write", f"`{cmd}` program contains shell/output primitives.", f"shell.write.{cmd}_program"
         )
@@ -784,11 +1018,11 @@ def _classify_git(args: list[str]) -> ShellClassification:
         flag = args[idx]
         if flag in ("--version", "--help"):
             return ShellClassification(True, "readonly", "Read-only `git` metadata allowed.", "shell.readonly.git")
-        if flag in ("-c", "--config-env") or flag.startswith("-c"):
+        if flag in ("-c", "--config-env") or flag.startswith(("-c", "--config-env=")):
             return ShellClassification(
                 False,
                 "write",
-                "`git -c` config overrides can execute hooks/aliases and are blocked before 'execute'.",
+                "`git -c`/`--config-env` config overrides can execute hooks/aliases and are blocked before 'execute'.",
                 "shell.write.git.config_override",
             )
         if flag == "--exec-path" or flag.startswith("--exec-path="):
@@ -884,17 +1118,39 @@ def _classify_git(args: list[str]) -> ShellClassification:
         )
 
     if sub == "config":
-        if any(
-            a in ("-l", "--list", "--get", "--get-all", "--get-regexp", "--show-origin") for a in sub_args
-        ) and not any(
-            a in ("--unset", "--unset-all", "--add", "--replace-all", "--remove-section", "--rename-section")
-            for a in sub_args
-        ):
+        mutating_cfg = {
+            "-e",
+            "--edit",
+            "-f",
+            "--file",
+            "--unset",
+            "--unset-all",
+            "--add",
+            "--replace-all",
+            "--remove-section",
+            "--rename-section",
+            "--blob",
+        }
+        if any(a in mutating_cfg or a.startswith(("--file=", "-f", "-e")) for a in sub_args):
             return ShellClassification(
-                True, "readonly", "Read-only `git config` query allowed.", "shell.readonly.git.config"
+                False, "write", "Mutating `git config` operation is blocked before 'execute'.", "shell.write.git.config"
+            )
+        has_list = any(a in ("-l", "--list") for a in sub_args)
+        has_get = any(a in ("--get", "--get-all", "--get-regexp") for a in sub_args)
+        positionals = [a for a in sub_args if not a.startswith("-")]
+        if has_list and not positionals:
+            return ShellClassification(
+                True, "readonly", "Read-only `git config --list` allowed.", "shell.readonly.git.config"
+            )
+        if has_get and len(positionals) == 1:
+            return ShellClassification(
+                True, "readonly", "Read-only `git config --get` query allowed.", "shell.readonly.git.config"
             )
         return ShellClassification(
-            False, "write", "Mutating `git config` operation is blocked before 'execute'.", "shell.write.git.config"
+            False,
+            "write",
+            "Mutating or ambiguous `git config` operation is blocked before 'execute'.",
+            "shell.write.git.config",
         )
 
     if sub == "worktree" and sub_args and sub_args[0] == "list":
@@ -1110,11 +1366,52 @@ def _classify_gh(args: list[str]) -> ShellClassification:
             True, "readonly", f"Read-only `gh {args[0]} {args[1]}` allowed.", f"shell.readonly.gh.{args[0]}_{args[1]}"
         )
     if args[0] == "api":
-        mutating_flags = {"-X", "--method", "-f", "-F", "--raw-field", "--field", "--input"}
-        if any(a in mutating_flags for a in args[1:]):
-            return ShellClassification(
-                False, "write", "Mutating `gh api` call is blocked before 'execute'.", "shell.write.gh.api"
-            )
+        rest = args[1:]
+        idx = 0
+        while idx < len(rest):
+            tok = rest[idx]
+            idx += 1
+            if tok in ("-X", "--method"):
+                method = rest[idx].upper() if idx < len(rest) else ""
+                idx += 1
+                if method not in ("GET", "HEAD"):
+                    return ShellClassification(
+                        False,
+                        "write",
+                        f"Mutating `gh api -X {method}` call is blocked before 'execute'.",
+                        "shell.write.gh.api",
+                    )
+                continue
+            if tok.startswith("--method="):
+                method = tok.split("=", 1)[1].upper()
+                if method not in ("GET", "HEAD"):
+                    return ShellClassification(
+                        False,
+                        "write",
+                        f"Mutating `gh api {tok}` call is blocked before 'execute'.",
+                        "shell.write.gh.api",
+                    )
+                continue
+            if tok.startswith("-X") and len(tok) > 2:
+                method = tok[2:].upper()
+                if method not in ("GET", "HEAD"):
+                    return ShellClassification(
+                        False,
+                        "write",
+                        f"Mutating `gh api {tok}` call is blocked before 'execute'.",
+                        "shell.write.gh.api",
+                    )
+                continue
+            if (
+                tok in ("-f", "-F", "--raw-field", "--field", "--input")
+                or tok.startswith(("-f", "-F", "--raw-field=", "--field=", "--input="))
+            ):
+                return ShellClassification(
+                    False,
+                    "write",
+                    f"Mutating `gh api {tok}` payload flag is blocked before 'execute'.",
+                    "shell.write.gh.api",
+                )
         return ShellClassification(True, "readonly", "Read-only `gh api` GET allowed.", "shell.readonly.gh.api")
     return ShellClassification(
         False,

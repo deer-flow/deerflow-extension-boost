@@ -1,40 +1,84 @@
-"""Evidence-backed verification runner and git diff-scope checker for Boost.
+"""Evidence-backed verification runner, host-sandbox observer, and git diff-scope checker.
 
 Design principles:
-1. Tamper-evident verification: `execute_verification_command` runs the check via
-   `subprocess.run(..., shell=False)` and derives pass/fail strictly from exit code
-   and timeout status — the LLM cannot forge a passing result.
-2. Secret-safe audit trail: stdout/stderr are redacted via `redact_secrets` before
-   hashing or excerpt truncation so credentials never enter Boost state.
-3. Diff-scope integrity: `collect_git_changed_files` and `evaluate_diff_scope`
-   compare real repository changes against declared `touched_areas` and reject
-   catch-all wildcard bypasses (`*`, `**`, `.`).
+1. Host-authorized execution boundary: `boost_run_verification` NEVER executes
+   arbitrary caller-supplied commands on the deployment host. Automated evidence
+   comes either from:
+   - Host-sandbox tool observation (`evidence_source="host-observed"` via
+     `TOOL_VISIBLE` middleware wrapping DeerFlow's per-user/per-thread sandbox), OR
+   - Operator-pinned `verification_profiles` / an injected `VerificationRunner`
+     (`evidence_source="executed"`, fixed argv, scrubbed env, isolated process tree).
+2. Process-tree lifecycle safety: subprocess execution uses an isolated process group
+   and terminates/reaps all descendants on timeout or cancellation (`cancel_event`).
+3. Diff-scope integrity: `collect_git_changed_files` captures `head_commit` and a
+   `snapshot_sha256` over working-tree status so completion can detect post-check
+   mutations, and `evaluate_diff_scope` rejects unbounded wildcard patterns.
 """
 
 from __future__ import annotations
 
 import hashlib
 import os
+import re
+import signal
 import subprocess
+import threading
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal, Protocol
 
 from deerflow_extension_boost.sanitize import matches_allowed_write_path, normalize_repo_path, redact_secrets
 
 _DISALLOWED_UNQUOTED_CHARS = frozenset({";", "|", "&", ">", "<", "\n", "\r", "`"})
-_CATCHALL_AREAS = frozenset({"", ".", "./", "/", "*", "**", "**/*"})
+_SENSITIVE_ENV_TOKENS = (
+    "API_KEY",
+    "APIKEY",
+    "SECRET",
+    "TOKEN",
+    "PASSWORD",
+    "PASSWD",
+    "PRIVATE_KEY",
+    "CREDENTIAL",
+    "AUTH_HEADER",
+)
+_WILDCARD_ONLY_RE = re.compile(r"^[*/?.]+$")
+
+# Patterns used to detect explicit failure markers in host sandbox tool outputs.
+_EXIT_CODE_RE = re.compile(r"\b(?:exit(?:ed)?(?:\s+with)?\s+code|returncode)\s*[:=]?\s*(\d+)\b", re.IGNORECASE)
+
+ObservedVerificationKind = Literal["test", "typecheck", "lint", "build"]
 
 
 class VerificationCommandError(ValueError):
-    """Raised when a verification command string cannot be safely parsed for execution."""
+    """Raised when a verification command or profile cannot be safely executed."""
+
+
+class VerificationCancelledError(RuntimeError):
+    """Raised when an in-flight verification execution is cancelled by the caller."""
+
+
+class VerificationRunner(Protocol):
+    """Injectable host-authorized verification runner (e.g., per-user sandbox adapter)."""
+
+    def run(
+        self,
+        *,
+        owner: str,
+        thread_id: str,
+        profile_name: str,
+        argv: Sequence[str],
+        cwd: Path | None,
+        timeout_seconds: float,
+        cancel_event: threading.Event | None = None,
+    ) -> VerificationEvidence: ...
 
 
 @dataclass(frozen=True, slots=True)
 class VerificationEvidence:
-    """Real execution evidence captured from running a verification command."""
+    """Real execution evidence captured from running a verification check."""
 
     command: str
     argv: tuple[str, ...]
@@ -68,11 +112,13 @@ class VerificationEvidence:
 
 @dataclass(frozen=True, slots=True)
 class DiffScopeSnapshot:
-    """Actual changed files collected from the workspace git repository."""
+    """Actual changed files and snapshot digest collected from the workspace git repository."""
 
     cwd: str
     is_git_repo: bool
     files: tuple[str, ...]
+    head_commit: str | None = None
+    snapshot_sha256: str = ""
     error: str | None = None
 
 
@@ -91,6 +137,123 @@ class DiffScopeReport:
         return len(self.unexpected_files) == 0
 
 
+def infer_verification_kind(command: str | None) -> ObservedVerificationKind | None:
+    """Infer automated verification kind for a host-sandbox shell command, or None if not a verification check."""
+    if not isinstance(command, str) or not command.strip():
+        return None
+    raw = command.strip()
+    # Simple token probe (strips env assignments / `uv run` / `python -m` prefixes).
+    try:
+        tokens = _tokenize_command(raw)
+    except VerificationCommandError:
+        return None
+    if not tokens:
+        return None
+
+    idx = 0
+    while idx < len(tokens) and "=" in tokens[idx] and not tokens[idx].startswith("-"):
+        idx += 1
+    if idx >= len(tokens):
+        return None
+
+    exe = _basename_executable(tokens[idx])
+    rest = tokens[idx + 1 :]
+
+    if exe == "uv" and rest and rest[0] == "run":
+        sub_idx = 1
+        while sub_idx < len(rest) and rest[sub_idx].startswith("-"):
+            flag = rest[sub_idx]
+            sub_idx += 1
+            if flag in ("--project", "--directory", "--python", "-p", "--with") and sub_idx < len(rest):
+                sub_idx += 1
+        if sub_idx < len(rest):
+            exe = _basename_executable(rest[sub_idx])
+            rest = rest[sub_idx + 1 :]
+
+    if exe in ("python", "python3", "py") and len(rest) >= 2 and rest[0] == "-m":
+        mod = rest[1].lower()
+        if mod in ("pytest", "unittest"):
+            return "test"
+        if mod in ("mypy", "pyright"):
+            return "typecheck"
+        if mod in ("ruff", "flake8", "pylint"):
+            return "lint"
+        if mod == "build":
+            return "build"
+        return None
+
+    if exe in ("pytest", "py.test", "vitest", "jest", "mocha"):
+        return "test"
+    if exe in ("mypy", "pyright", "tsc"):
+        return "typecheck"
+    if exe in ("ruff", "flake8", "pylint", "eslint", "biome"):
+        return "lint"
+    if exe in ("npm", "pnpm", "yarn") and rest:
+        sub = rest[0].lower()
+        if sub == "run" and len(rest) >= 2:
+            sub = rest[1].lower()
+        if sub in ("test", "unit", "e2e"):
+            return "test"
+        if sub in ("typecheck", "tsc", "types"):
+            return "typecheck"
+        if sub in ("lint", "check"):
+            return "lint"
+        if sub == "build":
+            return "build"
+        return None
+    if exe == "cargo" and rest:
+        sub = rest[0].lower()
+        if sub == "test":
+            return "test"
+        if sub == "check":
+            return "typecheck"
+        if sub in ("clippy", "fmt"):
+            return "lint"
+        if sub == "build":
+            return "build"
+        return None
+    if exe == "go" and rest:
+        sub = rest[0].lower()
+        if sub == "test":
+            return "test"
+        if sub == "vet":
+            return "lint"
+        if sub == "build":
+            return "build"
+        return None
+    return None
+
+
+def extract_observed_tool_outcome(result: object) -> tuple[bool, int | None, str]:
+    """Inspect a DeerFlow ToolMessage / string returned by the host sandbox tool.
+
+    Returns `(passed, parsed_exit_code, redacted_excerpt)`.
+    """
+    status_attr = getattr(result, "status", None)
+    content = getattr(result, "content", result)
+    if isinstance(content, list):
+        text = " ".join(str(part) for part in content)
+    elif content is None:
+        text = ""
+    else:
+        text = str(content)
+
+    redacted = redact_secrets(text)
+    parsed_exit: int | None = None
+    match = _EXIT_CODE_RE.search(redacted)
+    if match:
+        try:
+            parsed_exit = int(match.group(1))
+        except ValueError:
+            parsed_exit = None
+
+    if status_attr == "error":
+        return False, parsed_exit if parsed_exit not in (None, 0) else 1, _tail_excerpt(redacted, 800)
+    if parsed_exit is not None and parsed_exit != 0:
+        return False, parsed_exit, _tail_excerpt(redacted, 800)
+    return True, parsed_exit if parsed_exit is not None else 0, _tail_excerpt(redacted, 800)
+
+
 def parse_verification_argv(command: str) -> list[str]:
     """Parse a single verification command into argv while rejecting shell chaining/redirections."""
     if not isinstance(command, str) or not command.strip():
@@ -103,6 +266,445 @@ def parse_verification_argv(command: str) -> list[str]:
     if not tokens:
         raise VerificationCommandError("Verification command produced no executable arguments.")
     return tokens
+
+
+def execute_verification_argv(
+    argv: Sequence[str],
+    cwd: Path,
+    *,
+    display_command: str | None = None,
+    timeout_seconds: float = 25.0,
+    max_output_chars: int = 800,
+    scrub_env: bool = True,
+    cancel_event: threading.Event | None = None,
+) -> VerificationEvidence:
+    """Execute a pre-validated argv with `shell=False`, isolated process group, and descendant cleanup."""
+    argv_list = [str(tok) for tok in argv if isinstance(tok, str) and tok]
+    if not argv_list:
+        raise VerificationCommandError("Verification argv must be non-empty.")
+
+    resolved_cwd = cwd.resolve()
+    if not resolved_cwd.exists() or not resolved_cwd.is_dir():
+        raise VerificationCommandError(f"Verification workspace directory does not exist: {resolved_cwd}")
+
+    command_label = (display_command or " ".join(argv_list)).strip()
+    started = time.monotonic()
+    executed_at = datetime.now(UTC).isoformat()
+    timed_out = False
+    stdout_raw = ""
+    stderr_raw = ""
+    exit_code = 126
+    child_env = _build_scrubbed_env() if scrub_env else None
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise VerificationCancelledError("Verification was cancelled before process start.")
+
+    popen_kwargs: dict[str, object] = {
+        "cwd": str(resolved_cwd),
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "shell": False,
+        "env": child_env,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    try:
+        proc = subprocess.Popen(argv_list, **popen_kwargs)  # type: ignore[arg-type]
+    except FileNotFoundError:
+        exit_code = 127
+        stderr_raw = f"Verification executable not found: {argv_list[0]!r}"
+        return _build_evidence(
+            command_label,
+            tuple(argv_list),
+            exit_code,
+            started,
+            False,
+            stdout_raw,
+            stderr_raw,
+            max_output_chars,
+            str(resolved_cwd),
+            executed_at,
+        )
+    except OSError as exc:
+        exit_code = 126
+        stderr_raw = f"Failed to execute verification command: {exc}"
+        return _build_evidence(
+            command_label,
+            tuple(argv_list),
+            exit_code,
+            started,
+            False,
+            stdout_raw,
+            stderr_raw,
+            max_output_chars,
+            str(resolved_cwd),
+            executed_at,
+        )
+
+    deadline = started + max(0.05, float(timeout_seconds))
+    try:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                _terminate_process_tree(proc)
+                raise VerificationCancelledError("Verification execution cancelled.")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                exit_code = 124
+                stdout_raw, stderr_raw = _terminate_process_tree(proc)
+                if not stderr_raw.strip():
+                    stderr_raw = f"Verification command timed out after {timeout_seconds:.1f}s."
+                break
+            slice_wait = min(0.05, remaining)
+            try:
+                stdout_raw, stderr_raw = proc.communicate(timeout=slice_wait)
+                exit_code = int(proc.returncode if proc.returncode is not None else 1)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+    except VerificationCancelledError:
+        raise
+    except BaseException:
+        _terminate_process_tree(proc)
+        raise
+
+    return _build_evidence(
+        command_label,
+        tuple(argv_list),
+        exit_code,
+        started,
+        timed_out,
+        stdout_raw,
+        stderr_raw,
+        max_output_chars,
+        str(resolved_cwd),
+        executed_at,
+    )
+
+
+def execute_verification_command(
+    command: str,
+    cwd: Path,
+    *,
+    timeout_seconds: float = 25.0,
+    max_output_chars: int = 800,
+    scrub_env: bool = True,
+    cancel_event: threading.Event | None = None,
+) -> VerificationEvidence:
+    """Parse and execute a single verification command via `execute_verification_argv`."""
+    argv = parse_verification_argv(command)
+    return execute_verification_argv(
+        argv,
+        cwd,
+        display_command=command.strip(),
+        timeout_seconds=timeout_seconds,
+        max_output_chars=max_output_chars,
+        scrub_env=scrub_env,
+        cancel_event=cancel_event,
+    )
+
+
+def collect_git_changed_files(
+    cwd: Path,
+    *,
+    base_ref: str | None = None,
+    timeout_seconds: float = 15.0,
+) -> DiffScopeSnapshot:
+    """Collect working-tree (and optional base_ref..HEAD) changed files + snapshot SHA-256 using git."""
+    resolved_cwd = cwd.resolve()
+    if not resolved_cwd.exists() or not resolved_cwd.is_dir():
+        return DiffScopeSnapshot(
+            cwd=str(resolved_cwd),
+            is_git_repo=False,
+            files=(),
+            error=f"Workspace directory does not exist: {resolved_cwd}",
+        )
+
+    try:
+        proc = subprocess.run(
+            ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+            cwd=str(resolved_cwd),
+            capture_output=True,
+            text=False,
+            timeout=timeout_seconds,
+            shell=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return DiffScopeSnapshot(
+            cwd=str(resolved_cwd),
+            is_git_repo=False,
+            files=(),
+            error=f"Unable to run git status: {exc}",
+        )
+
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip() or f"git status exited with {proc.returncode}"
+        return DiffScopeSnapshot(cwd=str(resolved_cwd), is_git_repo=False, files=(), error=err)
+
+    head_commit: str | None = None
+    try:
+        head_proc = subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD"],
+            cwd=str(resolved_cwd),
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            shell=False,
+        )
+        if head_proc.returncode == 0 and head_proc.stdout.strip():
+            head_commit = head_proc.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        head_commit = None
+
+    changed: set[str] = set(_parse_git_porcelain_z(proc.stdout))
+
+    if base_ref and base_ref.strip():
+        clean_ref = base_ref.strip()
+        if clean_ref.startswith("-"):
+            return DiffScopeSnapshot(
+                cwd=str(resolved_cwd),
+                is_git_repo=True,
+                files=tuple(sorted(changed)),
+                head_commit=head_commit,
+                error="Invalid git base_ref starting with '-'.",
+            )
+        try:
+            diff_proc = subprocess.run(
+                ["git", "diff", "--name-only", "-z", f"{clean_ref}...HEAD"],
+                cwd=str(resolved_cwd),
+                capture_output=True,
+                text=False,
+                timeout=timeout_seconds,
+                shell=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return DiffScopeSnapshot(
+                cwd=str(resolved_cwd),
+                is_git_repo=True,
+                files=tuple(sorted(changed)),
+                head_commit=head_commit,
+                error=f"Unable to run git diff against {clean_ref!r}: {exc}",
+            )
+        if diff_proc.returncode != 0:
+            err = diff_proc.stderr.decode("utf-8", errors="replace").strip() or "git diff failed"
+            return DiffScopeSnapshot(
+                cwd=str(resolved_cwd),
+                is_git_repo=True,
+                files=tuple(sorted(changed)),
+                head_commit=head_commit,
+                error=err,
+            )
+        for raw_entry in diff_proc.stdout.split(b"\x00"):
+            if raw_entry:
+                norm = normalize_repo_path(raw_entry.decode("utf-8", errors="replace"))
+                if norm:
+                    changed.add(norm)
+
+    sorted_files = tuple(sorted(changed))
+    digest_input = (
+        f"head={head_commit or 'none'}\nbase={base_ref or ''}\nfiles=" + "\n".join(sorted_files)
+    ).encode("utf-8") + b"\nporcelain=" + proc.stdout
+    snapshot_sha256 = hashlib.sha256(digest_input).hexdigest()
+
+    return DiffScopeSnapshot(
+        cwd=str(resolved_cwd),
+        is_git_repo=True,
+        files=sorted_files,
+        head_commit=head_commit,
+        snapshot_sha256=snapshot_sha256,
+    )
+
+
+def is_unbounded_scope_pattern(raw_area: str, workspace_root: str | None = None) -> bool:
+    """Return True if a `touched_areas` entry is empty, traversal, or an unbounded catch-all wildcard."""
+    stripped = raw_area.strip().replace("\\", "/")
+    if not stripped:
+        return True
+    norm = normalize_repo_path(stripped, workspace_root).rstrip("/")
+    if not norm or ".." in norm.split("/"):
+        return True
+    if _WILDCARD_ONLY_RE.match(norm):
+        return True
+    segments = [seg for seg in norm.split("/") if seg]
+    if not segments:
+        return True
+    # Reject patterns with no concrete directory/file anchor (e.g. `**/*`, `**/*.py`, `*/*`, `*/**`, `*`).
+    first = segments[0]
+    if "**" in first or _WILDCARD_ONLY_RE.match(first):
+        return True
+    if len(segments) == 1 and ("*" in first or "?" in first):
+        # Single-segment wildcards like `*.py` or `*.*` match arbitrary top-level files; require a concrete prefix.
+        prefix = first.split("*", 1)[0].split("?", 1)[0]
+        if not prefix or prefix == ".":
+            return True
+    return False
+
+
+def evaluate_diff_scope(
+    changed_files: Sequence[str],
+    touched_areas: Sequence[str],
+    *,
+    allowed_write_patterns: Sequence[str] = (),
+    workspace_root: str | None = None,
+) -> DiffScopeReport:
+    """Verify every changed file falls within declared `touched_areas` or `allowed_write_patterns`."""
+    valid_areas: list[str] = []
+    ignored_catchalls: list[str] = []
+    for raw_area in touched_areas:
+        if is_unbounded_scope_pattern(raw_area, workspace_root):
+            if raw_area.strip():
+                ignored_catchalls.append(raw_area.strip())
+            continue
+        norm_area = normalize_repo_path(raw_area, workspace_root).rstrip("/")
+        valid_areas.append(norm_area)
+
+    checked: list[str] = []
+    in_scope: list[str] = []
+    allowlisted: list[str] = []
+    unexpected: list[str] = []
+
+    for raw_file in changed_files:
+        norm_file = normalize_repo_path(raw_file, workspace_root)
+        if not norm_file:
+            continue
+        checked.append(norm_file)
+        if _matches_any_area(norm_file, valid_areas):
+            in_scope.append(norm_file)
+        elif allowed_write_patterns and matches_allowed_write_path(norm_file, allowed_write_patterns):
+            allowlisted.append(norm_file)
+        else:
+            unexpected.append(norm_file)
+
+    return DiffScopeReport(
+        checked_files=tuple(checked),
+        in_scope=tuple(in_scope),
+        allowlisted=tuple(allowlisted),
+        unexpected_files=tuple(unexpected),
+        ignored_catchall_areas=tuple(ignored_catchalls),
+    )
+
+
+def _matches_any_area(norm_file: str, areas: Sequence[str]) -> bool:
+    file_lower = norm_file.lower()
+    for area in areas:
+        area_lower = area.lower()
+        if "*" in area or "?" in area:
+            if matches_allowed_write_path(norm_file, (area,)):
+                return True
+        elif file_lower == area_lower or file_lower.startswith(f"{area_lower}/"):
+            return True
+    return False
+
+
+def _parse_git_porcelain_z(payload: bytes) -> list[str]:
+    entries = payload.split(b"\x00")
+    files: list[str] = []
+    idx = 0
+    while idx < len(entries):
+        entry = entries[idx]
+        idx += 1
+        if len(entry) < 4:
+            continue
+        status = entry[:2].decode("ascii", errors="replace")
+        path_text = entry[3:].decode("utf-8", errors="replace")
+        norm = normalize_repo_path(path_text)
+        if norm:
+            files.append(norm)
+        if ("R" in status or "C" in status) and idx < len(entries):
+            orig_text = entries[idx].decode("utf-8", errors="replace")
+            idx += 1
+            orig_norm = normalize_repo_path(orig_text)
+            if orig_norm:
+                files.append(orig_norm)
+    return files
+
+
+def _terminate_process_tree(proc: subprocess.Popen[str]) -> tuple[str, str]:
+    """Terminate a verification process and all of its descendants, then reap output."""
+    if proc.poll() is None:
+        if os.name == "nt":
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    capture_output=True,
+                    timeout=5.0,
+                    shell=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        else:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                proc.terminate()
+            deadline = time.monotonic() + 0.25
+            while proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except OSError:
+                    proc.kill()
+    try:
+        out, err = proc.communicate(timeout=2.0)
+        return _coerce_text(out), _coerce_text(err)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            out, err = proc.communicate(timeout=1.0)
+            return _coerce_text(out), _coerce_text(err)
+        except subprocess.TimeoutExpired:
+            return "", ""
+
+
+def _build_evidence(
+    command_label: str,
+    argv: tuple[str, ...],
+    exit_code: int,
+    started: float,
+    timed_out: bool,
+    stdout_raw: str,
+    stderr_raw: str,
+    max_output_chars: int,
+    cwd_str: str,
+    executed_at: str,
+) -> VerificationEvidence:
+    duration_ms = max(0, int((time.monotonic() - started) * 1000))
+    redacted_stdout = redact_secrets(stdout_raw)
+    redacted_stderr = redact_secrets(stderr_raw)
+    digest_payload = (
+        f"exit={exit_code}\ntimed_out={timed_out}\n---stdout---\n{redacted_stdout}\n---stderr---\n{redacted_stderr}"
+    ).encode("utf-8", errors="replace")
+    output_sha256 = hashlib.sha256(digest_payload).hexdigest()
+    return VerificationEvidence(
+        command=command_label,
+        argv=argv,
+        exit_code=exit_code,
+        duration_ms=duration_ms,
+        timed_out=timed_out,
+        stdout_excerpt=_tail_excerpt(redacted_stdout, max_output_chars),
+        stderr_excerpt=_tail_excerpt(redacted_stderr, max_output_chars),
+        output_sha256=output_sha256,
+        cwd=cwd_str,
+        executed_at=executed_at,
+    )
 
 
 def _tokenize_command(raw: str) -> list[str]:
@@ -174,242 +776,6 @@ def _tokenize_command(raw: str) -> list[str]:
     return tokens
 
 
-def execute_verification_command(
-    command: str,
-    cwd: Path,
-    *,
-    timeout_seconds: float = 120.0,
-    max_output_chars: int = 800,
-) -> VerificationEvidence:
-    """Execute a verification command with `shell=False` and capture redacted evidence."""
-    argv = parse_verification_argv(command)
-    resolved_cwd = cwd.resolve()
-    if not resolved_cwd.exists() or not resolved_cwd.is_dir():
-        raise VerificationCommandError(f"Verification workspace directory does not exist: {resolved_cwd}")
-
-    started = time.monotonic()
-    executed_at = datetime.now(UTC).isoformat()
-    timed_out = False
-    stdout_raw = ""
-    stderr_raw = ""
-
-    try:
-        completed = subprocess.run(
-            argv,
-            cwd=str(resolved_cwd),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_seconds,
-            shell=False,
-        )
-        exit_code = int(completed.returncode)
-        stdout_raw = completed.stdout or ""
-        stderr_raw = completed.stderr or ""
-    except subprocess.TimeoutExpired as exc:
-        timed_out = True
-        exit_code = 124
-        stdout_raw = _coerce_text(exc.stdout)
-        stderr_raw = _coerce_text(exc.stderr) or f"Verification command timed out after {timeout_seconds:.1f}s."
-    except FileNotFoundError:
-        exit_code = 127
-        stderr_raw = f"Verification executable not found: {argv[0]!r}"
-    except OSError as exc:
-        exit_code = 126
-        stderr_raw = f"Failed to execute verification command: {exc}"
-
-    duration_ms = max(0, int((time.monotonic() - started) * 1000))
-    redacted_stdout = redact_secrets(stdout_raw)
-    redacted_stderr = redact_secrets(stderr_raw)
-
-    digest_payload = (
-        f"exit={exit_code}\ntimed_out={timed_out}\n---stdout---\n{redacted_stdout}\n---stderr---\n{redacted_stderr}"
-    ).encode("utf-8", errors="replace")
-    output_sha256 = hashlib.sha256(digest_payload).hexdigest()
-
-    return VerificationEvidence(
-        command=command.strip(),
-        argv=tuple(argv),
-        exit_code=exit_code,
-        duration_ms=duration_ms,
-        timed_out=timed_out,
-        stdout_excerpt=_tail_excerpt(redacted_stdout, max_output_chars),
-        stderr_excerpt=_tail_excerpt(redacted_stderr, max_output_chars),
-        output_sha256=output_sha256,
-        cwd=str(resolved_cwd),
-        executed_at=executed_at,
-    )
-
-
-def collect_git_changed_files(
-    cwd: Path,
-    *,
-    base_ref: str | None = None,
-    timeout_seconds: float = 15.0,
-) -> DiffScopeSnapshot:
-    """Collect working-tree (and optional base_ref..HEAD) changed files using git."""
-    resolved_cwd = cwd.resolve()
-    if not resolved_cwd.exists() or not resolved_cwd.is_dir():
-        return DiffScopeSnapshot(
-            cwd=str(resolved_cwd),
-            is_git_repo=False,
-            files=(),
-            error=f"Workspace directory does not exist: {resolved_cwd}",
-        )
-
-    try:
-        proc = subprocess.run(
-            ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
-            cwd=str(resolved_cwd),
-            capture_output=True,
-            text=False,
-            timeout=timeout_seconds,
-            shell=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return DiffScopeSnapshot(
-            cwd=str(resolved_cwd),
-            is_git_repo=False,
-            files=(),
-            error=f"Unable to run git status: {exc}",
-        )
-
-    if proc.returncode != 0:
-        err = proc.stderr.decode("utf-8", errors="replace").strip() or f"git status exited with {proc.returncode}"
-        return DiffScopeSnapshot(cwd=str(resolved_cwd), is_git_repo=False, files=(), error=err)
-
-    changed: set[str] = set(_parse_git_porcelain_z(proc.stdout))
-
-    if base_ref and base_ref.strip():
-        clean_ref = base_ref.strip()
-        if clean_ref.startswith("-"):
-            return DiffScopeSnapshot(
-                cwd=str(resolved_cwd),
-                is_git_repo=True,
-                files=tuple(sorted(changed)),
-                error="Invalid git base_ref starting with '-'.",
-            )
-        try:
-            diff_proc = subprocess.run(
-                ["git", "diff", "--name-only", "-z", f"{clean_ref}...HEAD"],
-                cwd=str(resolved_cwd),
-                capture_output=True,
-                text=False,
-                timeout=timeout_seconds,
-                shell=False,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            return DiffScopeSnapshot(
-                cwd=str(resolved_cwd),
-                is_git_repo=True,
-                files=tuple(sorted(changed)),
-                error=f"Unable to run git diff against {clean_ref!r}: {exc}",
-            )
-        if diff_proc.returncode != 0:
-            err = diff_proc.stderr.decode("utf-8", errors="replace").strip() or "git diff failed"
-            return DiffScopeSnapshot(
-                cwd=str(resolved_cwd),
-                is_git_repo=True,
-                files=tuple(sorted(changed)),
-                error=err,
-            )
-        for raw_entry in diff_proc.stdout.split(b"\x00"):
-            if raw_entry:
-                norm = normalize_repo_path(raw_entry.decode("utf-8", errors="replace"))
-                if norm:
-                    changed.add(norm)
-
-    return DiffScopeSnapshot(
-        cwd=str(resolved_cwd),
-        is_git_repo=True,
-        files=tuple(sorted(changed)),
-    )
-
-
-def evaluate_diff_scope(
-    changed_files: Sequence[str],
-    touched_areas: Sequence[str],
-    *,
-    allowed_write_patterns: Sequence[str] = (),
-    workspace_root: str | None = None,
-) -> DiffScopeReport:
-    """Verify every changed file falls within declared `touched_areas` or `allowed_write_patterns`."""
-    valid_areas: list[str] = []
-    ignored_catchalls: list[str] = []
-    for raw_area in touched_areas:
-        norm_area = normalize_repo_path(raw_area, workspace_root).rstrip("/")
-        if raw_area.strip().replace("\\", "/") in _CATCHALL_AREAS or norm_area in _CATCHALL_AREAS:
-            if raw_area.strip():
-                ignored_catchalls.append(raw_area.strip())
-            continue
-        if ".." in norm_area.split("/"):
-            ignored_catchalls.append(raw_area.strip())
-            continue
-        valid_areas.append(norm_area)
-
-    checked: list[str] = []
-    in_scope: list[str] = []
-    allowlisted: list[str] = []
-    unexpected: list[str] = []
-
-    for raw_file in changed_files:
-        norm_file = normalize_repo_path(raw_file, workspace_root)
-        if not norm_file:
-            continue
-        checked.append(norm_file)
-        if _matches_any_area(norm_file, valid_areas):
-            in_scope.append(norm_file)
-        elif allowed_write_patterns and matches_allowed_write_path(norm_file, allowed_write_patterns):
-            allowlisted.append(norm_file)
-        else:
-            unexpected.append(norm_file)
-
-    return DiffScopeReport(
-        checked_files=tuple(checked),
-        in_scope=tuple(in_scope),
-        allowlisted=tuple(allowlisted),
-        unexpected_files=tuple(unexpected),
-        ignored_catchall_areas=tuple(ignored_catchalls),
-    )
-
-
-def _matches_any_area(norm_file: str, areas: Sequence[str]) -> bool:
-    file_lower = norm_file.lower()
-    for area in areas:
-        area_lower = area.lower()
-        if "*" in area or "?" in area:
-            if matches_allowed_write_path(norm_file, (area,)):
-                return True
-        elif file_lower == area_lower or file_lower.startswith(f"{area_lower}/"):
-            return True
-    return False
-
-
-def _parse_git_porcelain_z(payload: bytes) -> list[str]:
-    entries = payload.split(b"\x00")
-    files: list[str] = []
-    idx = 0
-    while idx < len(entries):
-        entry = entries[idx]
-        idx += 1
-        if len(entry) < 4:
-            continue
-        status = entry[:2].decode("ascii", errors="replace")
-        path_text = entry[3:].decode("utf-8", errors="replace")
-        norm = normalize_repo_path(path_text)
-        if norm:
-            files.append(norm)
-        # In `git status --porcelain=v1 -z`, renames/copies emit a second NUL-terminated original path.
-        if ("R" in status or "C" in status) and idx < len(entries):
-            orig_text = entries[idx].decode("utf-8", errors="replace")
-            idx += 1
-            orig_norm = normalize_repo_path(orig_text)
-            if orig_norm:
-                files.append(orig_norm)
-    return files
-
-
 def _reject_shell_metacharacters(raw: str) -> None:
     in_single = False
     in_double = False
@@ -437,11 +803,11 @@ def _reject_shell_metacharacters(raw: str) -> None:
         if not in_single:
             if ch == "`" or (ch == "$" and idx + 1 < length and raw[idx + 1] == "("):
                 raise VerificationCommandError(
-                    "Command substitution is not permitted in `boost_run_verification`; run one direct command."
+                    "Command substitution is not permitted in verification commands; run one direct command."
                 )
         if not in_single and not in_double and ch in _DISALLOWED_UNQUOTED_CHARS:
             raise VerificationCommandError(
-                f"Shell operator {ch!r} is not permitted in `boost_run_verification`; run one direct command."
+                f"Shell operator {ch!r} is not permitted in verification commands; run one direct command."
             )
         idx += 1
     if in_single or in_double:
@@ -452,7 +818,6 @@ def _tail_excerpt(text: str, max_chars: int) -> str:
     stripped = text.strip()
     if not stripped:
         return ""
-    # Collapse excess newlines for compact audit logs while preserving the tail (test summaries live at the end).
     compact = " ".join(stripped.splitlines())
     if len(compact) <= max_chars:
         return compact
@@ -467,3 +832,21 @@ def _coerce_text(value: str | bytes | None) -> str:
     if isinstance(value, bytes):
         return value.decode("utf-8", errors="replace")
     return value
+
+
+def _basename_executable(token: str) -> str:
+    clean = token.strip().replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if clean.endswith(".exe"):
+        clean = clean[:-4]
+    return clean
+
+
+def _build_scrubbed_env() -> dict[str, str]:
+    """Return a copy of `os.environ` with common secret-bearing variables removed."""
+    scrubbed: dict[str, str] = {}
+    for key, val in os.environ.items():
+        upper = key.upper()
+        if any(tok in upper for tok in _SENSITIVE_ENV_TOKENS):
+            continue
+        scrubbed[key] = val
+    return scrubbed

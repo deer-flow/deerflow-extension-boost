@@ -210,3 +210,48 @@ def test_real_guardrail_middleware_smart_shell_write_gate(tmp_path: Path) -> Non
     )
     assert isinstance(denied, ToolMessage) and denied.status == "error"
     assert "boost.write_gate.shell_blocked" in denied.content
+
+
+def test_real_guardrail_middleware_provider_override_shares_active_engine_store(tmp_path: Path) -> None:
+    from deerflow_extension_boost import register_active_engine
+
+    active = BoostEngine(
+        parse_boost_config(
+            {
+                "enforcement": "block",
+                "shell_write_gate": "off",
+                "storage_path": str(tmp_path / "shared-active.sqlite3"),
+            }
+        ),
+        SqliteBoostStore(tmp_path / "shared-active.sqlite3"),
+        workspace_root="D:/repo",
+    )
+    active.start("alice", "thread-override", "Shared store test")
+    register_active_engine(active)
+    try:
+        mw = GuardrailMiddleware(BoostGuardrailProvider(shell_write_gate="smart"), fail_closed=True)
+        # Blocks both file write and mutating shell on the session registered in active engine
+        res_file = mw.wrap_tool_call(
+            _tool_request("write_file", {"file_path": "D:/repo/src/app.py"}, thread_id="thread-override"),
+            lambda _r: "BAD",
+        )
+        assert isinstance(res_file, ToolMessage) and res_file.status == "error"
+        assert "boost.write_gate.blocked" in res_file.content
+
+        res_shell = mw.wrap_tool_call(
+            _tool_request("bash", {"command": "sed -ni 's/a/b/' src/app.py"}, thread_id="thread-override"),
+            lambda _r: "BAD",
+        )
+        assert isinstance(res_shell, ToolMessage) and res_shell.status == "error"
+        assert "boost.write_gate.shell_blocked" in res_shell.content
+
+        # Allows provably read-only shell with quoted literal separators
+        assert (
+            mw.wrap_tool_call(
+                _tool_request("bash", {"command": "rg 'a;b' src/ && grep '>' README.md"}, thread_id="thread-override"),
+                lambda _r: "RO_OK",
+            )
+            == "RO_OK"
+        )
+    finally:
+        clear_active_engine()

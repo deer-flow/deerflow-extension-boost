@@ -2,29 +2,37 @@
 
 from __future__ import annotations
 
+import hashlib
+import threading
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
 from deerflow_extension_boost.config import BoostConfig, BoostProfile, resolve_profile_rules
-from deerflow_extension_boost.sanitize import matches_allowed_write_path, sanitize_text
+from deerflow_extension_boost.sanitize import matches_allowed_write_path, redact_secrets, sanitize_text
 from deerflow_extension_boost.shell_policy import classify_shell_command, is_shell_tool
 from deerflow_extension_boost.storage import SCHEMA_VERSION, VALID_PHASES, BoostStore
 from deerflow_extension_boost.verification import (
+    VerificationCancelledError,
     VerificationCommandError,
+    VerificationRunner,
     collect_git_changed_files,
     evaluate_diff_scope,
-    execute_verification_command,
+    execute_verification_argv,
 )
 
 ReviewStatus = Literal["pass", "concern", "blocker"]
 ReviewSource = Literal["self", "independent-critic"]
 VerificationKind = Literal["test", "typecheck", "lint", "build", "manual"]
 VerificationStatus = Literal["passed", "failed", "skipped"]
-VerificationEvidenceSource = Literal["self-reported", "executed"]
+VerificationEvidenceSource = Literal["self-reported", "executed", "host-observed"]
+
+VERIFIED_EVIDENCE_SOURCES = frozenset({"executed", "host-observed"})
+_MAX_DIFF_SCOPE_PREVIEW = 50
+_MAX_PATH_ITEM_LENGTH = 240
 
 AUTOMATED_VERIFICATION_KINDS = frozenset({"test", "typecheck", "lint", "build"})
 PRE_EXECUTE_PHASES = frozenset({"explore", "plan", "review"})
@@ -108,10 +116,29 @@ class ActionResult:
 class BoostEngine:
     """Thread- and owner-scoped Boost governance state machine."""
 
-    def __init__(self, config: BoostConfig, store: BoostStore, workspace_root: str | None = None) -> None:
+    def __init__(
+        self,
+        config: BoostConfig,
+        store: BoostStore,
+        workspace_root: str | None = None,
+        *,
+        verification_runner: VerificationRunner | None = None,
+        workspace_resolver: Callable[[str, str], Path | None] | None = None,
+    ) -> None:
         self.config = config
         self._store = store
         self._workspace_root = workspace_root or (str(config.workspace_root) if config.workspace_root else None)
+        self._verification_runner = verification_runner
+        self._workspace_resolver = workspace_resolver
+
+    @property
+    def store(self) -> BoostStore:
+        """Expose the active backing store so BoostGuardrailProvider can share it safely."""
+        return self._store
+
+    @property
+    def workspace_root(self) -> str | None:
+        return self._workspace_root
 
     def get_state(self, owner: str, thread_id: str) -> tuple[dict[str, Any] | None, str | None]:
         loaded = self._store.load(owner, thread_id)
@@ -435,6 +462,14 @@ class BoostEngine:
                     and prev.get("kind") == kind
                     and str(prev.get("command", "")).lower() == clean_cmd.lower()
                 ):
+                    prev_src = prev.get("evidence_source", "self-reported")
+                    # Actual failed runtime evidence (`executed` or `host-observed`) can ONLY
+                    # be cleared by a confirmed passing rerun with verified runtime evidence.
+                    if prev_src in VERIFIED_EVIDENCE_SOURCES and (
+                        evidence_source not in VERIFIED_EVIDENCE_SOURCES
+                        or (exit_code is not None and exit_code != 0)
+                    ):
+                        continue
                     prev["superseded"] = True
 
         entry: dict[str, Any] = {
@@ -477,17 +512,66 @@ class BoostEngine:
             data=entry,
         )
 
-    def run_verification(
+    def observe_host_verification(
         self,
         owner: str,
         thread_id: str,
         kind: VerificationKind,
         command: str,
         *,
+        passed: bool,
+        exit_code: int | None = None,
+        output_excerpt: str | None = None,
+    ) -> ActionResult | None:
+        """Record verification evidence observed from the host's own authorized sandbox tool."""
+        state, warning = self.get_state(owner, thread_id)
+        if warning is not None or state is None or state["status"] != "active" or state["phase"] != "verify":
+            return None
+        if kind not in AUTOMATED_VERIFICATION_KINDS:
+            return None
+
+        clean_excerpt = redact_secrets(output_excerpt or "")
+        effective_exit = (
+            exit_code if type(exit_code) is int else (0 if passed else 1)
+        )
+        derived_status: VerificationStatus = "passed" if (passed and effective_exit == 0) else "failed"
+        digest = hashlib.sha256(
+            f"host-observed\ncmd={command.strip()}\nexit={effective_exit}\n{clean_excerpt}".encode()
+        ).hexdigest()
+        summary = (
+            f"Host-observed `{sanitize_text(command, 200)}` "
+            f"(exit_code={effective_exit}, sha256={digest[:12]})"
+        )
+        if clean_excerpt:
+            summary = f"{summary} | {clean_excerpt}"
+        # Observed verification can generate files in the workspace; force diff-scope revalidation.
+        state["artifacts"].pop("diff_scope_check", None)
+        self._store.save(owner, thread_id, state)
+        return self.record_verification(
+            owner,
+            thread_id,
+            kind,
+            command,
+            derived_status,
+            summary,
+            evidence_source="host-observed",
+            exit_code=effective_exit,
+            output_sha256=digest,
+            output_excerpt=clean_excerpt or None,
+        )
+
+    def run_verification(
+        self,
+        owner: str,
+        thread_id: str,
+        kind: VerificationKind,
+        profile: str,
+        *,
         cwd: str | Path | None = None,
         timeout_seconds: float | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> ActionResult:
-        """Execute a real verification command (`shell=False`) and record tamper-evident evidence."""
+        """Execute an operator-pinned verification profile (never arbitrary caller-supplied argv)."""
         state, err = self._require_active(owner, thread_id)
         if err is not None:
             return err
@@ -500,16 +584,44 @@ class BoostEngine:
                 f"`boost_run_verification` requires an automated kind (test|typecheck|lint|build), got {kind!r}.",
             )
 
-        resolved_cwd = self._resolve_workspace_path(cwd)
-        if resolved_cwd is None:
+        profile_map = dict(self.config.verification_profiles)
+        if not profile_map and self._verification_runner is None:
+            return ActionResult(
+                ok=False,
+                code="EXECUTION_BOUNDARY_REQUIRED",
+                message=(
+                    "`boost_run_verification` does not execute arbitrary commands on the gateway process. "
+                    "Run tests through the host's authorized sandbox tool during `verify` (auto-observed by Boost), "
+                    "or configure operator-pinned `verification_profiles` / a host `VerificationRunner`."
+                ),
+                next_steps=[
+                    "Run your test/lint command via DeerFlow's sandbox shell tool during `verify`, or",
+                    "Configure named `verification_profiles` in Boost deployment config.",
+                ],
+                state=state,
+            )
+
+        clean_profile = profile.strip().lower()
+        if not clean_profile or (profile_map and clean_profile not in profile_map):
+            available = ", ".join(sorted(profile_map)) or "(runner-managed)"
+            return self._invalid_input(
+                state,
+                f"Unknown verification profile {profile!r}. Configured profiles: {available}.",
+            )
+
+        argv = profile_map.get(clean_profile, (clean_profile,))
+        resolved_cwd = self._resolve_workspace_path(owner, thread_id, cwd)
+        if self._verification_runner is None and resolved_cwd is None:
             return ActionResult(
                 ok=False,
                 code="WORKSPACE_UNCONFIGURED",
                 message=(
-                    "Cannot execute verification command because no `workspace_root` is configured "
-                    "on BoostConfig or BoostEngine."
+                    "Cannot execute verification profile because no per-user workspace resolver or "
+                    "`workspace_root` is configured."
                 ),
-                next_steps=["Configure an absolute `workspace_root` in Boost config to enable executed verification."],
+                next_steps=[
+                    "Configure a host VerificationRunner or workspace_root for operator verification profiles."
+                ],
                 state=state,
             )
 
@@ -518,16 +630,52 @@ class BoostEngine:
             if timeout_seconds is not None and not isinstance(timeout_seconds, bool)
             else self.config.verification_timeout_seconds
         )
-        effective_timeout = max(1.0, min(effective_timeout, 600.0))
+        effective_timeout = max(0.05, min(effective_timeout, 300.0))
 
         try:
-            evidence = execute_verification_command(
-                command,
-                resolved_cwd,
-                timeout_seconds=effective_timeout,
+            if self._verification_runner is not None:
+                evidence = self._verification_runner.run(
+                    owner=owner,
+                    thread_id=thread_id,
+                    profile_name=clean_profile,
+                    argv=argv,
+                    cwd=resolved_cwd,
+                    timeout_seconds=effective_timeout,
+                    cancel_event=cancel_event,
+                )
+            else:
+                assert resolved_cwd is not None
+                evidence = execute_verification_argv(
+                    argv,
+                    resolved_cwd,
+                    display_command=f"profile:{clean_profile} ({' '.join(argv)})",
+                    timeout_seconds=effective_timeout,
+                    cancel_event=cancel_event,
+                )
+        except VerificationCancelledError as exc:
+            # Never mutate session state after caller cancellation.
+            return ActionResult(
+                ok=False,
+                code="VERIFICATION_CANCELLED",
+                message=str(exc),
+                next_steps=["Retry `boost_run_verification` or run the check in the host sandbox."],
             )
         except VerificationCommandError as exc:
             return self._invalid_input(state, str(exc))
+
+        if cancel_event is not None and cancel_event.is_set():
+            return ActionResult(
+                ok=False,
+                code="VERIFICATION_CANCELLED",
+                message="Verification cancelled before recording result; session state unchanged.",
+                next_steps=["Retry `boost_run_verification` if needed."],
+            )
+
+        # Invalidate cached diff_scope_check because executing a check can write workspace files.
+        latest_state, _ = self.get_state(owner, thread_id)
+        if latest_state is not None and latest_state["status"] == "active":
+            latest_state["artifacts"].pop("diff_scope_check", None)
+            self._store.save(owner, thread_id, latest_state)
 
         derived_status: VerificationStatus = "passed" if evidence.passed else "failed"
         combined_excerpt = "\n".join(
@@ -561,7 +709,7 @@ class BoostEngine:
         cwd: str | Path | None = None,
         base_ref: str | None = None,
     ) -> ActionResult:
-        """Compare actual git changed files against declared `touched_areas` from `execute`."""
+        """Compare actual git changed files against declared `touched_areas` with bounded artifact output."""
         state, err = self._require_active(owner, thread_id)
         if err is not None:
             return err
@@ -569,70 +717,32 @@ class BoostEngine:
         if state["phase"] not in ("execute", "verify"):
             return self._wrong_phase(state, ("execute", "verify"))
 
-        source = "explicit"
-        files_to_check: Sequence[str]
-        if changed_files is not None:
-            files_to_check = tuple(changed_files)
-        else:
-            resolved_cwd = self._resolve_workspace_path(cwd)
-            if resolved_cwd is None:
-                return ActionResult(
-                    ok=False,
-                    code="WORKSPACE_UNCONFIGURED",
-                    message=(
-                        "Cannot inspect git diff scope because no `workspace_root` is configured "
-                        "on BoostConfig or BoostEngine."
-                    ),
-                    next_steps=["Configure an absolute `workspace_root` or pass explicit `changed_files`."],
-                    state=state,
-                )
-            snapshot = collect_git_changed_files(resolved_cwd, base_ref=base_ref)
-            if not snapshot.is_git_repo or snapshot.error:
-                return ActionResult(
-                    ok=False,
-                    code="DIFF_SCOPE_UNAVAILABLE",
-                    message=f"Could not inspect git diff scope: {snapshot.error or 'not a git repository'}.",
-                    next_steps=["Ensure `workspace_root` points to a valid git working tree."],
-                    state=state,
-                )
-            files_to_check = snapshot.files
-            source = "git"
-
-        report = evaluate_diff_scope(
-            files_to_check,
-            state["artifacts"].get("touched_areas", []),
-            allowed_write_patterns=self.config.allowed_write_patterns,
-            workspace_root=self._workspace_root,
-        )
-        record = {
-            "source": source,
-            "checked_at": _iso_now(),
-            "checked_files": list(report.checked_files),
-            "in_scope": list(report.in_scope),
-            "allowlisted": list(report.allowlisted),
-            "unexpected_files": list(report.unexpected_files),
-            "ignored_catchall_areas": list(report.ignored_catchall_areas),
-            "matched": report.matched,
-        }
-        state["artifacts"]["diff_scope_check"] = record
-        self._touch(
+        record, error_result = self._evaluate_and_store_diff_scope(
+            owner,
+            thread_id,
             state,
-            "diff_scope_checked",
-            (
-                f"Diff scope check ({source}): "
-                f"{'matched' if report.matched else f'{len(report.unexpected_files)} unexpected file(s)'}."
-            ),
+            changed_files=changed_files,
+            cwd=cwd,
+            base_ref=base_ref,
         )
-        self._store.save(owner, thread_id, state)
+        if error_result is not None:
+            return error_result
+        assert record is not None
 
-        if not report.matched:
-            unexpected_str = ", ".join(report.unexpected_files[:10])
+        if not record["matched"]:
+            unexpected_preview = record["unexpected_files"][:10]
+            unexpected_str = ", ".join(unexpected_preview)
+            more = (
+                f" (+{record['unexpected_count'] - len(unexpected_preview)} more)"
+                if record["unexpected_count"] > len(unexpected_preview)
+                else ""
+            )
             return ActionResult(
                 ok=False,
                 code="DIFF_SCOPE_VIOLATION",
                 message=(
-                    f"Diff scope violation: {len(report.unexpected_files)} changed file(s) fall outside "
-                    f"declared `touched_areas`: {unexpected_str}."
+                    f"Diff scope violation: {record['unexpected_count']} changed file(s) fall outside "
+                    f"declared `touched_areas`: {unexpected_str}{more}."
                 ),
                 next_steps=[
                     "Revert unintended edits or roll back to `execute` and update `touched_areas` transparently.",
@@ -646,7 +756,7 @@ class BoostEngine:
         return ActionResult(
             ok=True,
             message=(
-                f"Diff scope verified ({source}): all {len(report.checked_files)} changed file(s) "
+                f"Diff scope verified ({record['source']}): all {record['checked_count']} changed file(s) "
                 "match declared `touched_areas` or allowlisted doc paths."
             ),
             next_steps=(
@@ -757,6 +867,33 @@ class BoostEngine:
                 state=state,
             )
 
+        # Revalidate the live Git snapshot at completion time whenever enforce_diff_scope=True
+        # and a git workspace is bound so post-check mutations in `verify` cannot slip past.
+        if self.config.enforce_diff_scope:
+            existing_scope = state["artifacts"].get("diff_scope_check")
+            resolved_cwd = self._resolve_workspace_path(owner, thread_id)
+            should_revalidate_git = (
+                isinstance(existing_scope, dict) and existing_scope.get("source") == "git"
+            ) or (resolved_cwd is not None and not isinstance(existing_scope, dict))
+            if should_revalidate_git and resolved_cwd is not None:
+                prev_base = existing_scope.get("base_ref") if isinstance(existing_scope, dict) else None
+                _, reval_err = self._evaluate_and_store_diff_scope(
+                    owner,
+                    thread_id,
+                    state,
+                    changed_files=None,
+                    cwd=resolved_cwd,
+                    base_ref=prev_base if isinstance(prev_base, str) else None,
+                )
+                if reval_err is not None:
+                    return ActionResult(
+                        ok=False,
+                        code="GATE_BLOCKED",
+                        message=f"Live git diff-scope revalidation failed before completion: {reval_err.message}",
+                        next_steps=reval_err.next_steps,
+                        state=state,
+                    )
+
         gate = self.check_phase_exit(state)
         if not gate.allowed:
             self._touch(state, "gate_blocked", f"Blocked completion: {'; '.join(gate.missing)}")
@@ -861,11 +998,12 @@ class BoostEngine:
                     "Strict mode requires at least one PASSED automated check (test, typecheck, lint, or build)."
                 )
             if self.config.require_verified_execution and not any(
-                v.get("evidence_source") == "executed" and v.get("exit_code") == 0 for v in passed
+                v.get("evidence_source") in VERIFIED_EVIDENCE_SOURCES and v.get("exit_code") == 0 for v in passed
             ):
                 missing.append(
-                    "Verified execution required: run a real check via `boost_run_verification` "
-                    "(self-reported passes are rejected when `require_verified_execution=True`)."
+                    "Verified execution required: run a check in the host sandbox during `verify` "
+                    "(or via an operator-configured `boost_run_verification` profile); "
+                    "self-reported passes are rejected when `require_verified_execution=True`."
                 )
             if failed:
                 failed_ids = ", ".join(f"{v['id']}:{v['kind']}" for v in failed)
@@ -896,6 +1034,11 @@ class BoostEngine:
         if self.config.enforcement == "off" or not self.config.block_writes_before_execute:
             return WriteGateDecision(allowed=True, action="allow")
 
+        # Precedence (strictest wins, no silent relaxation):
+        # 1. Explicit `extra_gated_tools` blanket-blocks any listed tool (including shell tools).
+        # 2. Otherwise, when `shell_write_gate != "off"`, shell tools are evaluated via
+        #    `block_all` or deterministic fail-closed `smart` classification.
+        # 3. Built-in file-write tools are gated subject to `allowed_write_patterns`.
         gated_file = is_gated_write_tool(tool_name, self.config.extra_gated_tools)
         gated_shell = self.config.shell_write_gate != "off" and is_shell_tool(tool_name)
         if not gated_file and not gated_shell:
@@ -984,7 +1127,9 @@ class BoostEngine:
         executed_passed = sum(
             1
             for v in active_ver
-            if v.get("status") == "passed" and v.get("evidence_source") == "executed" and v.get("exit_code") == 0
+            if v.get("status") == "passed"
+            and v.get("evidence_source") in VERIFIED_EVIDENCE_SOURCES
+            and v.get("exit_code") == 0
         )
         failed = sum(1 for v in active_ver if v.get("status") == "failed")
         diff_scope = state["artifacts"].get("diff_scope_check")
@@ -1008,7 +1153,7 @@ class BoostEngine:
             f"Verifications (active): {passed} passed ({executed_passed} executed), {failed} failed",
         ]
         if isinstance(diff_scope, dict):
-            unexpected_count = len(diff_scope.get("unexpected_files", []))
+            unexpected_count = int(diff_scope.get("unexpected_count", len(diff_scope.get("unexpected_files", []))))
             scope_state = "matched" if diff_scope.get("matched") else f"violation ({unexpected_count} unexpected)"
             lines.append(f"Diff scope check: {scope_state}")
         if not gate.allowed:
@@ -1034,12 +1179,117 @@ class BoostEngine:
         }
         return "\n".join(lines), artifact
 
-    def _resolve_workspace_path(self, cwd: str | Path | None = None) -> Path | None:
+    def _resolve_workspace_path(
+        self,
+        owner: str,
+        thread_id: str,
+        cwd: str | Path | None = None,
+    ) -> Path | None:
         if cwd is not None:
             return Path(cwd)
+        if self._workspace_resolver is not None:
+            resolved = self._workspace_resolver(owner, thread_id)
+            if resolved is not None:
+                return Path(resolved)
         if self._workspace_root:
             return Path(self._workspace_root)
         return None
+
+    def _evaluate_and_store_diff_scope(
+        self,
+        owner: str,
+        thread_id: str,
+        state: dict[str, Any],
+        *,
+        changed_files: Sequence[str] | None,
+        cwd: str | Path | None,
+        base_ref: str | None,
+    ) -> tuple[dict[str, Any] | None, ActionResult | None]:
+        source = "explicit"
+        head_commit: str | None = None
+        snapshot_sha256 = ""
+        files_to_check: Sequence[str]
+        if changed_files is not None:
+            files_to_check = tuple(changed_files)
+            snapshot_sha256 = hashlib.sha256("\n".join(sorted(files_to_check)).encode("utf-8")).hexdigest()
+        else:
+            resolved_cwd = self._resolve_workspace_path(owner, thread_id, cwd)
+            if resolved_cwd is None:
+                return None, ActionResult(
+                    ok=False,
+                    code="WORKSPACE_UNCONFIGURED",
+                    message=(
+                        "Cannot inspect git diff scope because no per-user workspace resolver or "
+                        "`workspace_root` is configured."
+                    ),
+                    next_steps=["Configure a workspace resolver/`workspace_root` or pass explicit `changed_files`."],
+                    state=state,
+                )
+            snapshot = collect_git_changed_files(resolved_cwd, base_ref=base_ref)
+            if not snapshot.is_git_repo or snapshot.error:
+                return None, ActionResult(
+                    ok=False,
+                    code="DIFF_SCOPE_UNAVAILABLE",
+                    message=f"Could not inspect git diff scope: {snapshot.error or 'not a git repository'}.",
+                    next_steps=["Ensure the workspace points to a valid git working tree."],
+                    state=state,
+                )
+            files_to_check = snapshot.files
+            head_commit = snapshot.head_commit
+            snapshot_sha256 = snapshot.snapshot_sha256
+            source = "git"
+
+        report = evaluate_diff_scope(
+            files_to_check,
+            state["artifacts"].get("touched_areas", []),
+            allowed_write_patterns=self.config.allowed_write_patterns,
+            workspace_root=self._workspace_root,
+        )
+
+        def _cap(items: tuple[str, ...]) -> list[str]:
+            return [sanitize_text(p, _MAX_PATH_ITEM_LENGTH) for p in items[:_MAX_DIFF_SCOPE_PREVIEW]]
+
+        truncated = any(
+            len(seq) > _MAX_DIFF_SCOPE_PREVIEW
+            for seq in (
+                report.checked_files,
+                report.in_scope,
+                report.allowlisted,
+                report.unexpected_files,
+                report.ignored_catchall_areas,
+            )
+        )
+        record: dict[str, Any] = {
+            "source": source,
+            "base_ref": base_ref,
+            "head_commit": head_commit,
+            "snapshot_sha256": snapshot_sha256,
+            "checked_at": _iso_now(),
+            "checked_count": len(report.checked_files),
+            "in_scope_count": len(report.in_scope),
+            "allowlisted_count": len(report.allowlisted),
+            "unexpected_count": len(report.unexpected_files),
+            "ignored_catchall_count": len(report.ignored_catchall_areas),
+            "preview_limit": _MAX_DIFF_SCOPE_PREVIEW,
+            "truncated": truncated,
+            "checked_files": _cap(report.checked_files),
+            "in_scope": _cap(report.in_scope),
+            "allowlisted": _cap(report.allowlisted),
+            "unexpected_files": _cap(report.unexpected_files),
+            "ignored_catchall_areas": _cap(report.ignored_catchall_areas),
+            "matched": report.matched,
+        }
+        state["artifacts"]["diff_scope_check"] = record
+        self._touch(
+            state,
+            "diff_scope_checked",
+            (
+                f"Diff scope check ({source}): "
+                f"{'matched' if report.matched else f'{len(report.unexpected_files)} unexpected file(s)'}."
+            ),
+        )
+        self._store.save(owner, thread_id, state)
+        return record, None
 
     def _require_active(self, owner: str, thread_id: str) -> tuple[dict[str, Any] | None, ActionResult | None]:
         state, warning = self.get_state(owner, thread_id)
