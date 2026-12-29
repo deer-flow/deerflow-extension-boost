@@ -396,6 +396,7 @@ def build_plugin_contribution(
     fields = (
         SettingsField("default_profile", "Default Profile", "string", engine.config.default_profile),
         SettingsField("enforcement", "Write Gate Enforcement", "string", engine.config.enforcement),
+        SettingsField("shell_write_gate", "Shell Write Gate Mode", "string", engine.config.shell_write_gate),
         SettingsField("critic_enabled", "Independent Critic Enabled", "boolean", engine.config.critic_enabled),
     )
 

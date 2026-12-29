@@ -9,6 +9,7 @@ from typing import Any, Literal
 
 BoostProfile = Literal["standard", "strict"]
 EnforcementMode = Literal["block", "warn", "off"]
+ShellWriteGateMode = Literal["off", "smart", "block_all"]
 
 DEFAULT_REVIEW_PERSPECTIVES: tuple[str, ...] = (
     "architecture",
@@ -41,6 +42,7 @@ class BoostConfig:
     default_profile: BoostProfile = "standard"
     enforcement: EnforcementMode = "block"
     block_writes_before_execute: bool = True
+    shell_write_gate: ShellWriteGateMode = "off"
     min_review_perspectives: int = 2
     review_perspectives: tuple[str, ...] = DEFAULT_REVIEW_PERSPECTIVES
     allowed_write_patterns: tuple[str, ...] = DEFAULT_ALLOWED_WRITE_PATTERNS
@@ -83,6 +85,12 @@ def parse_boost_config(raw: Mapping[str, Any] | None) -> BoostConfig:
     block_writes = data.get("block_writes_before_execute", True)
     if type(block_writes) is not bool:
         raise ConfigValidationError("`block_writes_before_execute` must be a boolean.")
+
+    shell_write_gate = data.get("shell_write_gate", "off")
+    if shell_write_gate not in ("off", "smart", "block_all"):
+        raise ConfigValidationError(
+            f"Invalid `shell_write_gate`: {shell_write_gate!r}. Expected 'off', 'smart', or 'block_all'."
+        )
 
     preset_min_reviews, preset_auto_verify = PROFILE_PRESETS[default_profile]
 
@@ -152,6 +160,7 @@ def parse_boost_config(raw: Mapping[str, Any] | None) -> BoostConfig:
         default_profile=default_profile,
         enforcement=enforcement,
         block_writes_before_execute=block_writes,
+        shell_write_gate=shell_write_gate,
         min_review_perspectives=min_reviews,
         review_perspectives=review_perspectives,
         allowed_write_patterns=allowed_write_patterns,

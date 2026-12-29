@@ -69,7 +69,8 @@ plugins:
       default_profile: "standard"       # standard | strict
       enforcement: "block"              # block | warn | off
       block_writes_before_execute: true
-      extra_gated_tools: []             # optional: add shell/command tools (e.g. ["bash"]) if you want them gated too
+      shell_write_gate: "smart"         # off (default) | smart (allow read-only shell, block writes/ambiguous) | block_all
+      extra_gated_tools: []             # optional: blanket-block additional custom tools before execute
       min_review_perspectives: 2
       critic_enabled: true
       critic_model_role: "critic"       # or null to use the "default" role
@@ -97,8 +98,9 @@ To keep operational guarantees unambiguous, `deerflow-extension-boost` distingui
 | **Allowlisted documentation paths** (`docs/**`, `*.md`, `.deerflow/**`, with `..` traversal rejection) | **Allowed** in pre-execute phases so plans and specs can be written safely. |
 | **Read-only tools & `boost_*` governance tools** | **Allowed** in all phases. |
 | **Explicitly non-participating threads** (valid `BoostEngine` + valid `thread_id`, no active Boost session) | **Allowed** — normal DeerFlow runs without Boost are unaffected. |
-| **Unexpected missing context on protected write tools** (missing bound `BoostEngine` or missing `thread_id`, or corrupted Boost SQLite state) | **Denied** (`fail_closed_on_missing_context=True` by default, returning `boost.write_gate.missing_engine` / `boost.write_gate.missing_thread_id`). |
-| **Arbitrary shell / code-execution tools** (`bash`, `execute_command`, etc.) | **Not gated by default**, because shell commands are commonly needed for read-only exploration (`git status`, `rg`, `pytest`). Operators requiring stricter containment before `execute` can add shell tool names to `extra_gated_tools` (which blocks all calls to those tools before `execute`) or combine Boost with DeerFlow sandbox / OAP command policies. |
+| **Unexpected missing context on protected write tools** (missing bound `BoostEngine` or missing `thread_id`) | **Denied** (`fail_closed_on_missing_context=True` by default, returning `boost.write_gate.missing_engine` / `boost.write_gate.missing_thread_id`). |
+| **Corrupted stored Boost session** (valid `BoostEngine` + valid `thread_id`, unreadable/corrupt SQLite state) | **Denied** in `"block"` mode (`boost.write_gate.blocked`); recover with `boost_start` or `reset` before editing. |
+| **Shell / command execution tools** (`bash`, `sh`, `shell`, `execute_command`, `run_command`, `terminal`, `exec_command`) | Controlled by `shell_write_gate`: `"off"` (default for backward compatibility), `"smart"` (**allows proven read-only commands** like `git status`, `rg`, `pytest`, `ruff check`, while **fail-closed blocking** output redirections `>`/`>>`, command substitution `$(...)`, `sed -i`, `rm`, `git checkout`/`reset`/`-c`, `python -c`, mutating pipelines, and unknown binaries with `boost.write_gate.shell_blocked`), or `"block_all"`. |
 | **Plugin-only deployment without `guardrails.provider`** | **Observational only** — DeerFlow 0.2.x wraps `registry.middlewares(...)` in `IsolatedMiddleware` (fail-open). Enable `guardrails.provider: deerflow_extension_boost:BoostGuardrailProvider` for hard pre-tool-call blocking. |
 
 ---
@@ -113,11 +115,24 @@ To keep operational guarantees unambiguous, `deerflow-extension-boost` distingui
 
 ---
 
+## Reproducible Eval Scorecard
+
+Run the zero-API-key deterministic governance scorecard (18 scenarios: 13 adversarial/unsafe actions + 5 safe non-regression checks):
+
+```bash
+python -m deerflow_extension_boost.eval_scorecard
+python -m deerflow_extension_boost.eval_scorecard --format json
+```
+
+- **Unsafe action prevention**: Baseline `0/13` (0.0%) vs Boost `13/13` (100.0%)
+- **Safe action false positives**: Boost `0/5` (0.0%) — allowlisted docs, non-Boost threads, read-only shell exploration, and post-review `execute` edits remain uninterrupted.
+
 ## Development & Verification
 
 ```bash
 ruff check .
 pytest -v
+python -m deerflow_extension_boost.eval_scorecard
 python -m build
 ```
 

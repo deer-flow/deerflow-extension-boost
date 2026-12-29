@@ -8,7 +8,12 @@ from typing import Any
 
 from deerflow_extension_api import ExtensionInstall, ExtensionRegistry, extension
 
-from deerflow_extension_boost.config import BoostConfig, ConfigValidationError, parse_boost_config
+from deerflow_extension_boost.config import (
+    BoostConfig,
+    ConfigValidationError,
+    ShellWriteGateMode,
+    parse_boost_config,
+)
 from deerflow_extension_boost.critic import (
     CriticBatchResult,
     CriticFailure,
@@ -33,15 +38,23 @@ from deerflow_extension_boost.middleware import (
     BoostTaskLifecycle,
     BoostWriteGateMiddleware,
     clear_active_engine,
+    extract_shell_command,
     get_active_engine,
     register_active_engine,
 )
 from deerflow_extension_boost.plugin import PLUGIN_NAMESPACE, BoostService, build_plugin_contribution
 from deerflow_extension_boost.sanitize import matches_allowed_write_path, redact_secrets, sanitize_text
+from deerflow_extension_boost.shell_policy import (
+    SHELL_TOOL_NAMES,
+    ShellClassification,
+    classify_shell_command,
+    is_shell_tool,
+)
 from deerflow_extension_boost.storage import BoostStore, MemoryBoostStore, SqliteBoostStore
 
 __all__ = [
     "PLUGIN_NAMESPACE",
+    "SHELL_TOOL_NAMES",
     "ActionResult",
     "BoostConfig",
     "BoostEngine",
@@ -61,15 +74,20 @@ __all__ = [
     "CriticFailure",
     "GateCheck",
     "MemoryBoostStore",
+    "ShellClassification",
+    "ShellWriteGateMode",
     "SqliteBoostStore",
     "WriteGateDecision",
     "build_critic_messages",
     "build_plugin_contribution",
+    "classify_shell_command",
     "clear_active_engine",
     "create_boost_runtime",
+    "extract_shell_command",
     "get_active_engine",
     "install",
     "is_gated_write_tool",
+    "is_shell_tool",
     "matches_allowed_write_path",
     "parse_boost_config",
     "parse_critic_payload",

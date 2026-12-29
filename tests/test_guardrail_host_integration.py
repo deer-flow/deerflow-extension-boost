@@ -172,3 +172,41 @@ def test_real_guardrail_middleware_lead_and_subagent_enforcement(tmp_path: Path)
         )
         == "SUB_WRITTEN"
     )
+
+
+def test_real_guardrail_middleware_smart_shell_write_gate(tmp_path: Path) -> None:
+    engine = BoostEngine(
+        parse_boost_config(
+            {
+                "enforcement": "block",
+                "shell_write_gate": "smart",
+                "storage_path": str(tmp_path / "boost-shell.sqlite3"),
+            }
+        ),
+        SqliteBoostStore(tmp_path / "boost-shell.sqlite3"),
+        workspace_root="D:/repo",
+    )
+    engine.start("alice", "thread-smart-shell", "Audit auth flow")
+    mw = GuardrailMiddleware(BoostGuardrailProvider(engine), fail_closed=True)
+
+    # Read-only shell exploration passes for both lead and subagent
+    assert (
+        mw.wrap_tool_call(
+            _tool_request("bash", {"command": "git status && rg 'verify' src/"}, thread_id="thread-smart-shell"),
+            lambda _r: "RO_OK",
+        )
+        == "RO_OK"
+    )
+
+    # Mutating shell redirect blocked before execution with shell_blocked code
+    denied = mw.wrap_tool_call(
+        _tool_request(
+            "bash",
+            {"command": "echo 'pwn' > src/auth.py"},
+            thread_id="thread-smart-shell",
+            is_subagent=True,
+        ),
+        lambda _r: "BAD",
+    )
+    assert isinstance(denied, ToolMessage) and denied.status == "error"
+    assert "boost.write_gate.shell_blocked" in denied.content

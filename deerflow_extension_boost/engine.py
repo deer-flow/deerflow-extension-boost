@@ -9,6 +9,7 @@ from typing import Any, Literal
 
 from deerflow_extension_boost.config import BoostConfig, BoostProfile, resolve_profile_rules
 from deerflow_extension_boost.sanitize import matches_allowed_write_path, sanitize_text
+from deerflow_extension_boost.shell_policy import classify_shell_command, is_shell_tool
 from deerflow_extension_boost.storage import SCHEMA_VERSION, VALID_PHASES, BoostStore
 
 ReviewStatus = Literal["pass", "concern", "blocker"]
@@ -55,6 +56,7 @@ class WriteGateDecision:
     allowed: bool
     action: Literal["allow", "warn", "block"]
     reason: str | None = None
+    code: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -651,11 +653,14 @@ class BoostEngine:
         thread_id: str,
         tool_name: str,
         file_path: str | None = None,
+        command: str | None = None,
     ) -> WriteGateDecision:
         if self.config.enforcement == "off" or not self.config.block_writes_before_execute:
             return WriteGateDecision(allowed=True, action="allow")
 
-        if not is_gated_write_tool(tool_name, self.config.extra_gated_tools):
+        gated_file = is_gated_write_tool(tool_name, self.config.extra_gated_tools)
+        gated_shell = self.config.shell_write_gate != "off" and is_shell_tool(tool_name)
+        if not gated_file and not gated_shell:
             return WriteGateDecision(allowed=True, action="allow")
 
         state, warning = self.get_state(owner, thread_id)
@@ -665,11 +670,39 @@ class BoostEngine:
                 f"({warning}). Run `boost_start` or `reset` to recover before editing."
             )
             if self.config.enforcement == "warn":
-                return WriteGateDecision(allowed=True, action="warn", reason=reason)
-            return WriteGateDecision(allowed=False, action="block", reason=reason)
+                return WriteGateDecision(allowed=True, action="warn", reason=reason, code="boost.write_gate.blocked")
+            return WriteGateDecision(allowed=False, action="block", reason=reason, code="boost.write_gate.blocked")
 
         if state is None or state["status"] != "active" or state["phase"] not in PRE_EXECUTE_PHASES:
             return WriteGateDecision(allowed=True, action="allow")
+
+        if gated_shell and not gated_file:
+            if self.config.shell_write_gate == "smart":
+                verdict = classify_shell_command(command)
+                if verdict.readonly:
+                    return WriteGateDecision(allowed=True, action="allow")
+                reason = (
+                    f"[deerflow-boost] Shell tool {tool_name!r} blocked during phase '{state['phase']}' "
+                    f"({verdict.matched_rule}): {verdict.reason} Advance to 'execute' before running mutating "
+                    "or unverified shell commands, or call `boost_cancel` to leave Boost mode."
+                )
+            else:
+                reason = (
+                    f"[deerflow-boost] Shell tool {tool_name!r} is gated during phase '{state['phase']}' "
+                    "(shell_write_gate='block_all'). Advance to 'execute' before running shell commands, "
+                    "or call `boost_cancel` to leave Boost mode."
+                )
+            if self.config.enforcement == "warn":
+                self._touch(state, "gate_warned", reason)
+                self._store.save(owner, thread_id, state)
+                return WriteGateDecision(
+                    allowed=True, action="warn", reason=reason, code="boost.write_gate.shell_blocked"
+                )
+            self._touch(state, "gate_blocked", reason)
+            self._store.save(owner, thread_id, state)
+            return WriteGateDecision(
+                allowed=False, action="block", reason=reason, code="boost.write_gate.shell_blocked"
+            )
 
         if file_path and matches_allowed_write_path(
             file_path, self.config.allowed_write_patterns, self._workspace_root
@@ -686,11 +719,11 @@ class BoostEngine:
         if self.config.enforcement == "warn":
             self._touch(state, "gate_warned", reason)
             self._store.save(owner, thread_id, state)
-            return WriteGateDecision(allowed=True, action="warn", reason=reason)
+            return WriteGateDecision(allowed=True, action="warn", reason=reason, code="boost.write_gate.blocked")
 
         self._touch(state, "gate_blocked", reason)
         self._store.save(owner, thread_id, state)
-        return WriteGateDecision(allowed=False, action="block", reason=reason)
+        return WriteGateDecision(allowed=False, action="block", reason=reason, code="boost.write_gate.blocked")
 
     def format_status(self, owner: str, thread_id: str) -> tuple[str, dict[str, Any]]:
         state, warning = self.get_state(owner, thread_id)
