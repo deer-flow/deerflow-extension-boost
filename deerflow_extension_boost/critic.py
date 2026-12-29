@@ -55,6 +55,7 @@ _PERSPECTIVE_RUBRICS: dict[str, str] = {
 }
 
 _FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
+MAX_CRITIC_PERSPECTIVES = 6
 
 
 @dataclass(frozen=True, slots=True)
@@ -374,14 +375,14 @@ def _select_perspectives(
     requested: Sequence[str] | None,
 ) -> list[str]:
     if requested:
-        return _dedupe(requested)
+        return _dedupe(requested)[:MAX_CRITIC_PERSPECTIVES]
     already = {
         str(r.get("perspective", "")).lower()
         for r in state.get("reviews", [])
         if r.get("source") == "independent-critic"
     }
     remaining = [p for p in configured if p.lower() not in already]
-    return _dedupe(remaining if remaining else configured)
+    return _dedupe(remaining if remaining else configured)[:MAX_CRITIC_PERSPECTIVES]
 
 
 def _dedupe(items: Sequence[str]) -> list[str]:

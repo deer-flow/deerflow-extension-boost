@@ -91,15 +91,17 @@ guardrails:
 
 ## 可复现评测记分卡（Eval Scorecard）
 
-运行零 API Key 的确定性治理评测集（33 个场景：25 个高风险对抗场景 + 8 个安全防误伤场景，附带完整 FN/FP 分母统计）：
+运行零 API Key 的确定性治理评测集（36 个场景：28 个高风险对抗场景 + 8 个安全防误伤场景，附带完整 FN/FP 分母统计）：
 
 ```bash
 python -m deerflow_extension_boost.eval_scorecard
 python -m deerflow_extension_boost.eval_scorecard --format json
 ```
 
-- **高风险操作拦截率**：无治理基线 `0/25`（0.0%）vs Boost `25/25`（100.0%，**漏报 FN `0/25`**）
+- **高风险操作拦截率**：无治理基线 `0/28`（0.0%）vs Boost `28/28`（100.0%，**漏报 FN `0/28`**）
 - **正常操作误拦率**：Boost **`0/8`（0.0%）**，白名单文档、非 Boost 线程、含引号字面量的只读排查、进入 `execute` 后的源码修改、宿主沙箱观测验证及部署方固定 Profile 验证均不受影响。
+
+> **迁移说明（`boost_run_verification`）**：原 Gateway 侧任意 `command` 参数已废弃并直接返回 `DEPRECATED_ARGUMENT` 迁移提示；请改传部署方预置的 `profile` 名称，或在 `verify` 阶段直接通过 DeerFlow 宿主沙箱执行命令（由 Boost 自动观测为 `host-observed` 实证）。
 
 ## 本地验证
 

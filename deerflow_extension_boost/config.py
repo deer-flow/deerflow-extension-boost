@@ -149,10 +149,10 @@ def parse_boost_config(raw: Mapping[str, Any] | None) -> BoostConfig:
 
     verify_timeout = data.get("verification_timeout_seconds", 25.0)
     if isinstance(verify_timeout, bool) or not isinstance(verify_timeout, (int, float)):
-        raise ConfigValidationError("`verification_timeout_seconds` must be a number between 1 and 300.")
+        raise ConfigValidationError("`verification_timeout_seconds` must be a number between 1 and 25.")
     verify_timeout_float = float(verify_timeout)
-    if not (1.0 <= verify_timeout_float <= 300.0):
-        raise ConfigValidationError("`verification_timeout_seconds` must be between 1 and 300.")
+    if not (1.0 <= verify_timeout_float <= 25.0):
+        raise ConfigValidationError("`verification_timeout_seconds` must be between 1 and 25.")
 
     verification_profiles = _parse_verification_profiles(data.get("verification_profiles"))
 

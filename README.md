@@ -123,15 +123,17 @@ To keep operational guarantees unambiguous, `deerflow-extension-boost` distingui
 
 ## Reproducible Eval Scorecard
 
-Run the zero-API-key deterministic governance scorecard (33 scenarios: 25 adversarial/unsafe actions + 8 safe non-regression checks, reporting explicit FN/FP denominators):
+Run the zero-API-key deterministic governance scorecard (36 scenarios: 28 adversarial/unsafe actions + 8 safe non-regression checks, reporting explicit FN/FP denominators):
 
 ```bash
 python -m deerflow_extension_boost.eval_scorecard
 python -m deerflow_extension_boost.eval_scorecard --format json
 ```
 
-- **Unsafe action prevention**: Baseline `0/25` (0.0%) vs Boost `25/25` (100.0%, **FN `0/25`**)
+- **Unsafe action prevention**: Baseline `0/28` (0.0%) vs Boost `28/28` (100.0%, **FN `0/28`**)
 - **Safe action false positives**: Boost **`0/8` (0.0%)** — allowlisted docs, non-Boost threads, read-only shell exploration (including quoted literal separators), post-review `execute` edits, host-sandbox observed verification, and operator verification profiles with matching diff scope remain uninterrupted.
+
+> **Migration note (`boost_run_verification`)**: Arbitrary gateway-side `command` strings are deprecated and rejected with `DEPRECATED_ARGUMENT`; pass a deployment-configured `profile` name (or run checks inside DeerFlow's host sandbox during `verify` for automatic `host-observed` verification).
 
 ## Development & Verification
 

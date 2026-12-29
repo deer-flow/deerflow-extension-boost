@@ -18,6 +18,7 @@ Design principles:
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import signal
@@ -46,8 +47,28 @@ _SENSITIVE_ENV_TOKENS = (
 )
 _WILDCARD_ONLY_RE = re.compile(r"^[*/?.]+$")
 
-# Patterns used to detect explicit failure markers in host sandbox tool outputs.
-_EXIT_CODE_RE = re.compile(r"\b(?:exit(?:ed)?(?:\s+with)?\s+code|returncode)\s*[:=]?\s*(\d+)\b", re.IGNORECASE)
+# Patterns used to detect explicit failure/exit markers in host sandbox tool outputs.
+_EXIT_CODE_RE = re.compile(
+    r'(?:\b(?:exit(?:ed)?(?:\s+with)?\s+code|returncode)\s*[:=]?\s*(-?\d+)\b|"exit_code"\s*:\s*(-?\d+)|"returncode"\s*:\s*(-?\d+))',
+    re.IGNORECASE,
+)
+_INFO_PROBE_FLAGS_EXACT = frozenset({"-V", "-h", "-?"})
+_INFO_PROBE_FLAGS_LOWER = frozenset(
+    {
+        "--version",
+        "--help",
+        "--collect-only",
+        "--co",
+        "--fixtures",
+        "--markers",
+        "--show-config",
+        "--setup-only",
+        "--setup-plan",
+        "--list-tests",
+        "--no-run",
+    }
+)
+_INFO_PROBE_SUBCOMMANDS = frozenset({"version", "help", "rule", "linter"})
 
 ObservedVerificationKind = Literal["test", "typecheck", "lint", "build"]
 
@@ -138,12 +159,17 @@ class DiffScopeReport:
 
 
 def infer_verification_kind(command: str | None) -> ObservedVerificationKind | None:
-    """Infer automated verification kind for a host-sandbox shell command, or None if not a verification check."""
+    """Infer automated verification kind for a single host-sandbox verification command.
+
+    Rejects compound shell chains (e.g. `pytest || true`) and informational/no-run probes
+    (e.g. `pytest --version`, `--collect-only`, `--help`, `cargo test --no-run`) so they
+    cannot satisfy `require_verified_execution` without running real checks.
+    """
     if not isinstance(command, str) or not command.strip():
         return None
     raw = command.strip()
-    # Simple token probe (strips env assignments / `uv run` / `python -m` prefixes).
     try:
+        _reject_shell_metacharacters(raw)
         tokens = _tokenize_command(raw)
     except VerificationCommandError:
         return None
@@ -170,13 +196,23 @@ def infer_verification_kind(command: str | None) -> ObservedVerificationKind | N
             exe = _basename_executable(rest[sub_idx])
             rest = rest[sub_idx + 1 :]
 
+    if _has_info_probe_args(rest):
+        return None
+
     if exe in ("python", "python3", "py") and len(rest) >= 2 and rest[0] == "-m":
         mod = rest[1].lower()
+        mod_rest = rest[2:]
+        if _has_info_probe_args(mod_rest):
+            return None
         if mod in ("pytest", "unittest"):
             return "test"
         if mod in ("mypy", "pyright"):
             return "typecheck"
-        if mod in ("ruff", "flake8", "pylint"):
+        if mod == "ruff":
+            if not mod_rest or mod_rest[0].lower() in _INFO_PROBE_SUBCOMMANDS:
+                return None
+            return "lint"
+        if mod in ("flake8", "pylint"):
             return "lint"
         if mod == "build":
             return "build"
@@ -186,7 +222,11 @@ def infer_verification_kind(command: str | None) -> ObservedVerificationKind | N
         return "test"
     if exe in ("mypy", "pyright", "tsc"):
         return "typecheck"
-    if exe in ("ruff", "flake8", "pylint", "eslint", "biome"):
+    if exe == "ruff":
+        if not rest or rest[0].lower() in _INFO_PROBE_SUBCOMMANDS:
+            return None
+        return "lint"
+    if exe in ("flake8", "pylint", "eslint", "biome"):
         return "lint"
     if exe in ("npm", "pnpm", "yarn") and rest:
         sub = rest[0].lower()
@@ -224,10 +264,25 @@ def infer_verification_kind(command: str | None) -> ObservedVerificationKind | N
     return None
 
 
-def extract_observed_tool_outcome(result: object) -> tuple[bool, int | None, str]:
-    """Inspect a DeerFlow ToolMessage / string returned by the host sandbox tool.
+def _has_info_probe_args(args: Sequence[str]) -> bool:
+    for tok in args:
+        if tok == "--":
+            break
+        if tok in _INFO_PROBE_FLAGS_EXACT:
+            return True
+        low = tok.lower()
+        if low in _INFO_PROBE_FLAGS_LOWER or any(low.startswith(f"{f}=") for f in _INFO_PROBE_FLAGS_LOWER):
+            return True
+    return False
+
+
+def extract_observed_tool_outcome(result: object) -> tuple[bool | None, int | None, str]:
+    """Inspect a DeerFlow ToolMessage / host tool return value fail-closed.
 
     Returns `(passed, parsed_exit_code, redacted_excerpt)`.
+    `passed` is `None` when successful execution cannot be reliably established
+    (for example, plain string output with no exit metadata), so callers never
+    invent a synthetic `exit_code=0` pass.
     """
     status_attr = getattr(result, "status", None)
     content = getattr(result, "content", result)
@@ -239,19 +294,54 @@ def extract_observed_tool_outcome(result: object) -> tuple[bool, int | None, str
         text = str(content)
 
     redacted = redact_secrets(text)
-    parsed_exit: int | None = None
-    match = _EXIT_CODE_RE.search(redacted)
-    if match:
-        try:
-            parsed_exit = int(match.group(1))
-        except ValueError:
-            parsed_exit = None
+    excerpt = _tail_excerpt(redacted, 800)
 
-    if status_attr == "error":
-        return False, parsed_exit if parsed_exit not in (None, 0) else 1, _tail_excerpt(redacted, 800)
-    if parsed_exit is not None and parsed_exit != 0:
-        return False, parsed_exit, _tail_excerpt(redacted, 800)
-    return True, parsed_exit if parsed_exit is not None else 0, _tail_excerpt(redacted, 800)
+    parsed_exit: int | None = None
+    json_status_failed = False
+    json_status_passed = False
+
+    trimmed = redacted.strip()
+    if trimmed.startswith("{") and trimmed.endswith("}"):
+        try:
+            obj = json.loads(trimmed)
+        except json.JSONDecodeError:
+            obj = None
+        if isinstance(obj, dict):
+            for key in ("exit_code", "returncode", "exitCode", "return_code"):
+                val = obj.get(key)
+                if type(val) is int:
+                    parsed_exit = val
+                    break
+            if obj.get("ok") is False or obj.get("success") is False:
+                json_status_failed = True
+            raw_st = obj.get("status")
+            if isinstance(raw_st, str):
+                st_low = raw_st.strip().lower()
+                if st_low in ("error", "failed", "failure", "timeout"):
+                    json_status_failed = True
+                elif st_low in ("ok", "passed", "success"):
+                    json_status_passed = True
+
+    if parsed_exit is None:
+        match = _EXIT_CODE_RE.search(redacted)
+        if match:
+            raw_code = next((g for g in match.groups() if g is not None), None)
+            if raw_code is not None:
+                try:
+                    parsed_exit = int(raw_code)
+                except ValueError:
+                    parsed_exit = None
+
+    if status_attr == "error" or json_status_failed:
+        return False, parsed_exit if parsed_exit not in (None, 0) else 1, excerpt
+    if parsed_exit is not None:
+        if parsed_exit != 0:
+            return False, parsed_exit, excerpt
+        return True, 0, excerpt
+    if status_attr == "success" or json_status_passed:
+        return True, 0, excerpt
+    # Fail-closed: cannot prove successful execution from unstructured output without exit metadata.
+    return None, None, excerpt
 
 
 def parse_verification_argv(command: str) -> list[str]:

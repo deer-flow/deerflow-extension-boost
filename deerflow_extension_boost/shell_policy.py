@@ -60,7 +60,6 @@ _ALWAYS_READONLY_COMMANDS: frozenset[str] = frozenset(
         "grep",
         "egrep",
         "fgrep",
-        "tree",
         "stat",
         "file",
         "which",
@@ -70,15 +69,12 @@ _ALWAYS_READONLY_COMMANDS: frozenset[str] = frozenset(
         "whoami",
         "id",
         "uname",
-        "hostname",
-        "date",
         "echo",
         "printf",
         "true",
         "false",
         "test",
         "[",
-        "diff",
         "cmp",
         "comm",
         "uniq",
@@ -103,7 +99,6 @@ _ALWAYS_READONLY_COMMANDS: frozenset[str] = frozenset(
         "strings",
         "hexdump",
         "od",
-        "bat",
     }
 )
 
@@ -612,6 +607,21 @@ def _classify_single_segment(segment: str) -> ShellClassification:
     if cmd == "xxd":
         return _classify_xxd(args)
 
+    if cmd == "diff":
+        return _classify_diff(args)
+
+    if cmd == "tree":
+        return _classify_tree(args)
+
+    if cmd == "bat":
+        return _classify_bat(args)
+
+    if cmd == "date":
+        return _classify_date(args)
+
+    if cmd == "hostname":
+        return _classify_hostname(args)
+
     if cmd == "find":
         for a in args:
             if a in _FIND_MUTATING_FLAGS:
@@ -771,19 +781,129 @@ def _classify_xxd(args: list[str]) -> ShellClassification:
     return ShellClassification(True, "readonly", "Read-only `xxd` stdout dump allowed.", "shell.readonly.xxd")
 
 
+def _classify_diff(args: list[str]) -> ShellClassification:
+    for a in args:
+        if a == "--":
+            break
+        if a == "--output" or a.startswith("--output="):
+            return ShellClassification(
+                False,
+                "write",
+                "`diff --output` writes to a file and is blocked before 'execute'.",
+                "shell.write.diff_output",
+            )
+    return ShellClassification(True, "readonly", "Read-only `diff` allowed.", "shell.readonly.diff")
+
+
+def _classify_tree(args: list[str]) -> ShellClassification:
+    for a in args:
+        if a == "--":
+            break
+        if a in ("--output", "-o") or a.startswith("--output=") or (
+            a.startswith("-") and not a.startswith("--") and "o" in a[1:]
+        ):
+            return ShellClassification(
+                False,
+                "write",
+                f"`tree {a}` writes output to a file (`-o`) and is blocked before 'execute'.",
+                "shell.write.tree_output",
+            )
+    return ShellClassification(True, "readonly", "Read-only `tree` allowed.", "shell.readonly.tree")
+
+
+def _classify_bat(args: list[str]) -> ShellClassification:
+    if args and args[0] == "cache":
+        return ShellClassification(
+            False,
+            "write",
+            "`bat cache` mutates bat cache files and is blocked before 'execute'.",
+            "shell.write.bat_write",
+        )
+    for a in args:
+        if a == "--":
+            break
+        if a == "--generate-config-file" or a.startswith("--generate-config-file="):
+            return ShellClassification(
+                False,
+                "write",
+                "`bat --generate-config-file` writes a config file and is blocked before 'execute'.",
+                "shell.write.bat_write",
+            )
+    return ShellClassification(True, "readonly", "Read-only `bat` allowed.", "shell.readonly.bat")
+
+
+def _classify_date(args: list[str]) -> ShellClassification:
+    for a in args:
+        if a == "--":
+            break
+        if a in ("--set", "-s") or a.startswith("--set=") or (
+            a.startswith("-") and not a.startswith("--") and "s" in a[1:]
+        ):
+            return ShellClassification(
+                False,
+                "write",
+                f"`date {a}` mutates the system clock and is blocked before 'execute'.",
+                "shell.write.date_set",
+            )
+    return ShellClassification(True, "readonly", "Read-only `date` query allowed.", "shell.readonly.date")
+
+
+def _classify_hostname(args: list[str]) -> ShellClassification:
+    allowed_flags = {
+        "-s",
+        "-f",
+        "-i",
+        "-I",
+        "-d",
+        "-a",
+        "-A",
+        "-y",
+        "--short",
+        "--fqdn",
+        "--long",
+        "--ip-address",
+        "--all-ip-addresses",
+        "--domain",
+        "--alias",
+        "--nis",
+        "--version",
+        "-V",
+    }
+    for a in args:
+        if a in allowed_flags:
+            continue
+        return ShellClassification(
+            False,
+            "write",
+            f"`hostname {a}` may mutate system hostname and is blocked before 'execute'.",
+            "shell.write.hostname_set",
+        )
+    return ShellClassification(True, "readonly", "Read-only `hostname` query allowed.", "shell.readonly.hostname")
+
+
 def _classify_sed(args: list[str]) -> ShellClassification:
-    # Only allow provably read-only sed flags and safe print/substitution expressions.
+    # Scan ALL arguments (respecting `--`) because GNU sed accepts options such as `-i`
+    # even after the script expression or input filenames (`sed 's/a/b/' -i file.py`).
     safe_long_flags = {"--quiet", "--silent", "--regexp-extended", "--expression"}
     expressions: list[str] = []
+    positionals: list[str] = []
     idx = 0
     has_expr_flag = False
+    after_double_dash = False
     while idx < len(args):
         tok = args[idx]
-        if tok == "--":
+        if after_double_dash:
+            positionals.append(tok)
             idx += 1
-            break
+            continue
+        if tok == "--":
+            after_double_dash = True
+            idx += 1
+            continue
         if not tok.startswith("-") or tok == "-":
-            break
+            positionals.append(tok)
+            idx += 1
+            continue
         if tok.startswith("--"):
             if tok == "--in-place" or tok.startswith("--in-place="):
                 return ShellClassification(
@@ -869,9 +989,9 @@ def _classify_sed(args: list[str]) -> ShellClassification:
         idx += 1
 
     if not has_expr_flag:
-        if idx >= len(args):
+        if not positionals:
             return ShellClassification(False, "ambiguous", "Bare `sed` without expression.", "shell.ambiguous.sed_expr")
-        expressions.append(args[idx])
+        expressions.append(positionals[0])
 
     for expr in expressions:
         if not _is_safe_readonly_sed_script(expr):

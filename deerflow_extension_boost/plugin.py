@@ -75,7 +75,7 @@ def build_plugin_contribution(
     async def handle_status(_payload: Mapping[str, Any], ctx: ToolContext) -> PluginToolResult:
         owner, thread_id = _require_owner_thread(ctx)
         text, artifact = await asyncio.to_thread(engine.format_status, owner, thread_id)
-        return PluginToolResult(content=text, artifact=artifact)
+        return PluginToolResult(content=text, artifact=_bound_artifact_payload(artifact))
 
     async def handle_record_explore(payload: Mapping[str, Any], ctx: ToolContext) -> PluginToolResult:
         owner, thread_id = _require_owner_thread(ctx)
@@ -106,7 +106,7 @@ def build_plugin_contribution(
             focus=focus if isinstance(focus, str) else None,
             max_timeout_seconds=27.0,
         )
-        return PluginToolResult(content=batch.format_text(), artifact=batch.to_artifact())
+        return PluginToolResult(content=batch.format_text(), artifact=_bound_artifact_payload(batch.to_artifact()))
 
     async def handle_record_review(payload: Mapping[str, Any], ctx: ToolContext) -> PluginToolResult:
         owner, thread_id = _require_owner_thread(ctx)
@@ -160,6 +160,33 @@ def build_plugin_contribution(
 
     async def handle_run_verification(payload: Mapping[str, Any], ctx: ToolContext) -> PluginToolResult:
         owner, thread_id = _require_owner_thread(ctx)
+        profile = _as_str(payload.get("profile")).strip()
+        deprecated_cmd = _as_str(payload.get("command")).strip()
+        if not profile:
+            if deprecated_cmd:
+                return _wrap_result(
+                    ActionResult(
+                        ok=False,
+                        code="DEPRECATED_ARGUMENT",
+                        message=(
+                            "`boost_run_verification` no longer executes arbitrary `command` strings on the gateway "
+                            "process. Pass a deployment-configured `profile` name instead, or run your command via "
+                            "DeerFlow's authorized host sandbox during `verify` (auto-observed by Boost)."
+                        ),
+                        next_steps=[
+                            "Run the check via DeerFlow's host sandbox shell tool during `verify`, or",
+                            "Pass `profile='<configured_name>'` matching `verification_profiles` in Boost config.",
+                        ],
+                    )
+                )
+            return _wrap_result(
+                ActionResult(
+                    ok=False,
+                    code="INVALID_INPUT",
+                    message="`boost_run_verification` requires a non-empty `profile` name.",
+                    next_steps=["Pass `profile='<configured_name>'` matching `verification_profiles`."],
+                )
+            )
         raw_timeout = payload.get("timeout_seconds")
         timeout_val = (
             float(raw_timeout)
@@ -175,7 +202,7 @@ def build_plugin_contribution(
                     owner,
                     thread_id,
                     _as_str(payload.get("kind")),  # type: ignore[arg-type]
-                    _as_str(payload.get("profile")),
+                    profile,
                     timeout_seconds=bounded_timeout,
                     cancel_event=cancel_event,
                 ),
@@ -410,9 +437,14 @@ def build_plugin_contribution(
                 "properties": {
                     "kind": {"type": "string", "enum": ["test", "typecheck", "lint", "build"]},
                     "profile": {"type": "string", "maxLength": 80},
+                    "command": {
+                        "type": "string",
+                        "maxLength": 400,
+                        "description": "Deprecated: arbitrary gateway commands are rejected; pass `profile` instead.",
+                    },
                     "timeout_seconds": {"type": "number", "minimum": 1, "maximum": 25},
                 },
-                "required": ["kind", "profile"],
+                "required": ["kind"],
                 "additionalProperties": False,
             },
             handle_run_verification,
@@ -546,17 +578,36 @@ def _bound_artifact_payload(payload: dict[str, Any]) -> dict[str, Any]:
     encoded = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
     if len(encoded) <= _MAX_TOOL_ARTIFACT_BYTES:
         return payload
-    trimmed = dict(payload)
+    trimmed: dict[str, Any] = {}
+    for key, val in payload.items():
+        if isinstance(val, Mapping):
+            trimmed[key] = _compact_mapping(val)
+        elif isinstance(val, list):
+            trimmed[key] = [_compact_item(item) for item in val[:10]]
+        elif isinstance(val, str) and len(val) > 512:
+            trimmed[key] = f"{val[:512]}... [truncated]"
+        else:
+            trimmed[key] = val
     trimmed["artifact_truncated"] = True
     trimmed["original_artifact_bytes"] = len(encoded)
-    if isinstance(trimmed.get("data"), Mapping):
-        compact_data: dict[str, Any] = {}
-        for k, v in trimmed["data"].items():
-            if isinstance(v, list):
-                compact_data[k] = v[:10]
-            elif isinstance(v, str) and len(v) > 512:
-                compact_data[k] = f"{v[:512]}... [truncated]"
-            else:
-                compact_data[k] = v
-        trimmed["data"] = compact_data
     return trimmed
+
+
+def _compact_mapping(mapping: Mapping[str, Any]) -> dict[str, Any]:
+    compact: dict[str, Any] = {}
+    for k, v in mapping.items():
+        if isinstance(v, list):
+            compact[k] = [_compact_item(item) for item in v[:10]]
+        elif isinstance(v, str) and len(v) > 512:
+            compact[k] = f"{v[:512]}... [truncated]"
+        else:
+            compact[k] = v
+    return compact
+
+
+def _compact_item(item: Any) -> Any:
+    if isinstance(item, Mapping):
+        return _compact_mapping(item)
+    if isinstance(item, str) and len(item) > 256:
+        return f"{item[:256]}... [truncated]"
+    return item

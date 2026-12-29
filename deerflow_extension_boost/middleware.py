@@ -255,6 +255,8 @@ class BoostWriteGateMiddleware(_BaseMiddleware):
         if kind is None or not command:
             return
         passed, exit_code, excerpt = extract_observed_tool_outcome(result)
+        if passed is None:
+            return
         self._engine.observe_host_verification(
             owner,
             thread_id,

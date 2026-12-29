@@ -359,3 +359,136 @@ def test_evaluate_diff_scope_catchall_rejection() -> None:
     assert report.matched is False
     assert report.unexpected_files == ("src/auth.py",)
     assert set(report.ignored_catchall_areas) == {"**/*", "**/*.py", "*/*"}
+
+
+def test_info_probes_and_unverified_or_negative_outcomes_cannot_pass_observed_gate() -> None:
+    from deerflow_extension_boost import extract_observed_tool_outcome, infer_verification_kind
+
+    for probe in (
+        "pytest --version",
+        "python -m pytest --version",
+        "pytest --collect-only -q",
+        "pytest --co",
+        "ruff --version",
+        "ruff rule E501",
+        "mypy --help",
+        "tsc --version",
+        "cargo test --no-run",
+        "pytest || true",
+    ):
+        assert infer_verification_kind(probe) is None, f"Probe {probe!r} must not count as verification"
+
+    assert infer_verification_kind("pytest -v tests/test_engine.py") == "test"
+    assert infer_verification_kind("python -m pytest -q tests/") == "test"
+
+    # Negative exit codes and JSON failures must be parsed as failed, never exit_code=0.
+    passed_neg, code_neg, _ = extract_observed_tool_outcome("killed: returncode=-9")
+    assert passed_neg is False and code_neg == -9
+
+    passed_json_fail, code_json_fail, _ = extract_observed_tool_outcome('{"exit_code": 1, "stdout": "FAILED"}')
+    assert passed_json_fail is False and code_json_fail == 1
+
+    # Unstructured plain string without exit metadata must return passed=None (unknown, fail-closed).
+    passed_unknown, code_unknown, _ = extract_observed_tool_outcome("some output without exit metadata")
+    assert passed_unknown is None and code_unknown is None
+
+    # Explicit JSON exit_code=0 passes cleanly.
+    passed_json_ok, code_json_ok, _ = extract_observed_tool_outcome('{"exit_code": 0, "stdout": "5 passed"}')
+    assert passed_json_ok is True and code_json_ok == 0
+
+
+def test_base_ref_preserved_across_verification_invalidation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    subprocess.run(["git", "init"], cwd=str(tmp_path), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(tmp_path), check=True)
+    subprocess.run(["git", "config", "user.name", "Boost Test"], cwd=str(tmp_path), check=True)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "retry.py").write_text("R = 1\n", encoding="utf-8")
+    (tmp_path / "src" / "auth.py").write_text("A = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=str(tmp_path), check=True)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=str(tmp_path), check=True, capture_output=True)
+    base_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=str(tmp_path), check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    # Commit an out-of-scope edit to src/auth.py so working tree is clean!
+    (tmp_path / "src" / "auth.py").write_text("A = 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "src/auth.py"], cwd=str(tmp_path), check=True)
+    subprocess.run(["git", "commit", "-m", "out-of-scope"], cwd=str(tmp_path), check=True, capture_output=True)
+
+    cfg = parse_boost_config(
+        {
+            "default_profile": "strict",
+            "workspace_root": str(tmp_path),
+            "require_verified_execution": True,
+            "enforce_diff_scope": True,
+            "verification_profiles": {"unit": [sys.executable, "-c", "print('ok')"]},
+        }
+    )
+    engine = BoostEngine(cfg, MemoryBoostStore())
+    _advance_to_verify(engine, "alice", "thr-base", ["src/retry.py"])
+
+    # Initial check with base_ref catches committed out-of-scope src/auth.py.
+    r_scope = engine.check_diff_scope("alice", "thr-base", base_ref=base_sha)
+    assert r_scope.ok is False and r_scope.code == "DIFF_SCOPE_VIOLATION"
+
+    # Running verification invalidates diff_scope_check, but MUST preserve base_ref!
+    assert engine.run_verification("alice", "thr-base", "test", "unit").ok is True
+
+    # Completion revalidates with preserved base_ref and STILL blocks!
+    r_comp = engine.complete("alice", "thr-base", "Trying to bypass base_ref.")
+    assert r_comp.ok is False and r_comp.code == "GATE_BLOCKED"
+
+
+def test_deprecated_command_arg_timeout_alignment_and_critic_artifact_bound() -> None:
+    from deerflow_extension_api import ExtensionRuntimeDeps, ModelInvocationResult
+
+    from deerflow_extension_boost import ConfigValidationError
+
+    with pytest.raises(ConfigValidationError, match="between 1 and 25"):
+        parse_boost_config({"verification_timeout_seconds": 120})
+
+    engine = BoostEngine(parse_boost_config({"default_profile": "standard"}), MemoryBoostStore())
+    service = BoostService()
+    contrib = build_plugin_contribution(engine, service)
+    tools = {t.name: t for t in contrib.tools}
+    tctx = ToolContext(principal=ExtensionPrincipal(user_id="alice"), settings={}, thread_id="thr-mig")
+
+    class VerboseInvoker:
+        async def invoke(self, request):
+            del request
+            return ModelInvocationResult(
+                content="",
+                structured_output={
+                    "status": "pass",
+                    "summary": "S" * 1800,
+                    "recommendations": ["R" * 280 for _ in range(5)],
+                },
+                resolved_model="verbose-critic",
+            )
+
+    async def _run() -> None:
+        # Deprecated `command` argument returns clear migration error instead of raw schema failure.
+        r_dep = await tools["boost_run_verification"].handler({"kind": "test", "command": "pytest"}, tctx)
+        assert r_dep.artifact["ok"] is False
+        assert r_dep.artifact["code"] == "DEPRECATED_ARGUMENT"
+
+        # Critic review caps perspectives to 6 and bounds artifact under 48 KiB.
+        await service.start(ExtensionRuntimeDeps(model_invoker=VerboseInvoker()))
+        await tools["boost_start"].handler({"goal": "Test critic cap"}, tctx)
+        await tools["boost_record_explore"].handler({"note": "Explored."}, tctx)
+        await tools["boost_advance"].handler({}, tctx)
+        await tools["boost_record_plan"].handler({"plan_summary": "Plan.", "acceptance_criteria": ["AC1"]}, tctx)
+        await tools["boost_advance"].handler({}, tctx)
+        many_perspectives = [f"lens-{i}" for i in range(15)]
+        r_crit = await tools["boost_run_critic_review"].handler({"perspectives": many_perspectives}, tctx)
+        assert len(r_crit.artifact["succeeded"]) == 6
+        assert len(json.dumps(r_crit.artifact, ensure_ascii=False).encode("utf-8")) <= 48 * 1024
+
+        r_st = await tools["boost_status"].handler({}, tctx)
+        assert len(json.dumps(r_st.artifact, ensure_ascii=False).encode("utf-8")) <= 48 * 1024
+
+    asyncio.run(_run())

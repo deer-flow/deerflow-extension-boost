@@ -840,6 +840,8 @@ class BoostEngine:
             for ver in state["verifications"]:
                 ver["superseded"] = True
             state["artifacts"].pop("diff_scope_check", None)
+            if target_phase == "plan":
+                state["artifacts"].pop("diff_scope_base_ref", None)
 
         previous = state["phase"]
         state["phase"] = target_phase
@@ -869,14 +871,21 @@ class BoostEngine:
 
         # Revalidate the live Git snapshot at completion time whenever enforce_diff_scope=True
         # and a git workspace is bound so post-check mutations in `verify` cannot slip past.
+        # Preserve `diff_scope_base_ref` across verification invalidations so committed changes
+        # against the requested base ref are never silently dropped.
         if self.config.enforce_diff_scope:
             existing_scope = state["artifacts"].get("diff_scope_check")
+            preserved_base = state["artifacts"].get("diff_scope_base_ref")
             resolved_cwd = self._resolve_workspace_path(owner, thread_id)
             should_revalidate_git = (
                 isinstance(existing_scope, dict) and existing_scope.get("source") == "git"
             ) or (resolved_cwd is not None and not isinstance(existing_scope, dict))
             if should_revalidate_git and resolved_cwd is not None:
-                prev_base = existing_scope.get("base_ref") if isinstance(existing_scope, dict) else None
+                prev_base = (
+                    existing_scope.get("base_ref")
+                    if isinstance(existing_scope, dict) and existing_scope.get("base_ref")
+                    else preserved_base
+                )
                 _, reval_err = self._evaluate_and_store_diff_scope(
                     owner,
                     thread_id,
@@ -1280,6 +1289,11 @@ class BoostEngine:
             "matched": report.matched,
         }
         state["artifacts"]["diff_scope_check"] = record
+        if source == "git":
+            if base_ref:
+                state["artifacts"]["diff_scope_base_ref"] = base_ref
+            else:
+                state["artifacts"].pop("diff_scope_base_ref", None)
         self._touch(
             state,
             "diff_scope_checked",
