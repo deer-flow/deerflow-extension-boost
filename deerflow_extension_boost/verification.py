@@ -369,9 +369,13 @@ def execute_verification_argv(
     cancel_event: threading.Event | None = None,
 ) -> VerificationEvidence:
     """Execute a pre-validated argv with `shell=False`, isolated process group, and descendant cleanup."""
-    argv_list = [str(tok) for tok in argv if isinstance(tok, str) and tok]
-    if not argv_list:
-        raise VerificationCommandError("Verification argv must be non-empty.")
+    argv_list: list[str] = []
+    for tok in argv:
+        if not isinstance(tok, str):
+            raise VerificationCommandError("Verification argv elements must be strings.")
+        argv_list.append(tok)
+    if not argv_list or not argv_list[0].strip():
+        raise VerificationCommandError("Verification argv must start with a non-empty executable.")
 
     resolved_cwd = cwd.resolve()
     if not resolved_cwd.exists() or not resolved_cwd.is_dir():

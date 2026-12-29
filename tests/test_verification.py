@@ -488,6 +488,17 @@ def test_checked_cwd_override_preserved_for_completion_revalidation(
     assert r_ok.ok is True and r_ok.state is not None and r_ok.state["status"] == "completed"
 
 
+def test_execute_verification_command_preserves_empty_arguments(tmp_path: Path) -> None:
+    from deerflow_extension_boost import execute_verification_command
+
+    py = sys.executable.replace("\\", "/")
+    expr = "import sys; assert sys.argv[1:] == ['', 'tail'], sys.argv[1:]; print('empty-arg-ok')"
+    cmd = f'"{py}" -c "{expr}" "" tail'
+    ev = execute_verification_command(cmd, tmp_path)
+    assert ev.passed is True, f"Expected empty arg preserved, got: {ev}"
+    assert "empty-arg-ok" in ev.stdout_excerpt
+
+
 def test_deprecated_command_arg_timeout_alignment_and_critic_artifact_bound() -> None:
     from deerflow_extension_api import ExtensionRuntimeDeps, ModelInvocationResult
 

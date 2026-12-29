@@ -947,32 +947,41 @@ def _classify_sed(args: list[str]) -> ShellClassification:
                 "shell.ambiguous.sed_flag",
             )
 
-        # Short option cluster (e.g. `-n`, `-ni`, `-En`, `-e`, `-f`).
+        # Short option cluster (e.g. `-n`, `-ni`, `-En`, `-e's/input/output/'`, `-f`).
+        # Parse options in left-to-right order so `-e<script>` treats everything after `e`
+        # as the script expression rather than mistaking `i`/`f` inside the script for flags.
         cluster = tok[1:]
-        if "i" in cluster:
+        prefix = cluster
+        e_attached: str | None = None
+        if "e" in cluster:
+            e_pos = cluster.index("e")
+            prefix = cluster[:e_pos]
+            e_attached = cluster[e_pos + 1 :]
+
+        if "i" in prefix:
             return ShellClassification(
                 False,
                 "write",
                 f"`sed {tok}` edits files in place (`-i`) and is blocked before 'execute'.",
                 "shell.write.sed_inplace",
             )
-        if "f" in cluster:
+        if "f" in prefix:
             return ShellClassification(
                 False,
                 "ambiguous",
                 f"`sed {tok}` loads an external script (`-f`) and cannot be verified read-only.",
                 "shell.ambiguous.sed_file",
             )
-        if "e" in cluster:
-            e_pos = cluster.index("e")
-            before_e = cluster[:e_pos]
-            if any(ch not in ("n", "E", "r") for ch in before_e):
-                return ShellClassification(
-                    False, "ambiguous", f"Unsupported `sed` flag cluster {tok!r}.", "shell.ambiguous.sed_flag"
-                )
-            attached = cluster[e_pos + 1 :]
-            if attached:
-                expressions.append(attached)
+        if any(ch not in ("n", "E", "r") for ch in prefix):
+            return ShellClassification(
+                False,
+                "ambiguous",
+                f"Unsupported `sed` flag cluster {tok!r} is denied fail-closed before 'execute'.",
+                "shell.ambiguous.sed_flag",
+            )
+        if e_attached is not None:
+            if e_attached:
+                expressions.append(e_attached)
                 idx += 1
             else:
                 if idx + 1 >= len(args):
@@ -983,13 +992,6 @@ def _classify_sed(args: list[str]) -> ShellClassification:
                 idx += 2
             has_expr_flag = True
             continue
-        if any(ch not in ("n", "E", "r") for ch in cluster):
-            return ShellClassification(
-                False,
-                "ambiguous",
-                f"Unsupported `sed` flag cluster {tok!r} is denied fail-closed before 'execute'.",
-                "shell.ambiguous.sed_flag",
-            )
         idx += 1
 
     if not has_expr_flag:
