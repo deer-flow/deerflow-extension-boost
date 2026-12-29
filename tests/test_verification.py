@@ -443,6 +443,51 @@ def test_base_ref_preserved_across_verification_invalidation(
     assert r_comp.ok is False and r_comp.code == "GATE_BLOCKED"
 
 
+def test_checked_cwd_override_preserved_for_completion_revalidation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    # Configured workspace_root is a NON-git parent directory; actual repo lives in sub_repo!
+    sub_repo = tmp_path / "sub_repo"
+    sub_repo.mkdir()
+    subprocess.run(["git", "init"], cwd=str(sub_repo), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(sub_repo), check=True)
+    subprocess.run(["git", "config", "user.name", "Boost Test"], cwd=str(sub_repo), check=True)
+    (sub_repo / "src").mkdir()
+    (sub_repo / "src" / "retry.py").write_text("R = 1\n", encoding="utf-8")
+    (sub_repo / "src" / "other.py").write_text("O = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=str(sub_repo), check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=str(sub_repo), check=True, capture_output=True)
+    (sub_repo / "src" / "retry.py").write_text("R = 2\n", encoding="utf-8")
+
+    cfg = parse_boost_config(
+        {
+            "default_profile": "strict",
+            "workspace_root": str(tmp_path),
+            "require_verified_execution": True,
+            "enforce_diff_scope": True,
+            "verification_profiles": {"unit": [sys.executable, "-c", "print('ok')"]},
+        }
+    )
+    engine = BoostEngine(cfg, MemoryBoostStore())
+    _advance_to_verify(engine, "alice", "thr-cwd", ["src/retry.py"])
+
+    # Check scope against sub_repo (override cwd), then run verification (invalidates diff_scope_check).
+    assert engine.check_diff_scope("alice", "thr-cwd", cwd=sub_repo).ok is True
+    assert engine.run_verification("alice", "thr-cwd", "test", "unit", cwd=sub_repo).ok is True
+
+    # Post-check out-of-scope edit in sub_repo is caught at complete() using preserved sub_repo cwd!
+    (sub_repo / "src" / "other.py").write_text("O = 2\n", encoding="utf-8")
+    r_blocked = engine.complete("alice", "thr-cwd", "Sneaky edit in sub_repo.")
+    assert r_blocked.ok is False and r_blocked.code == "GATE_BLOCKED"
+
+    # Revert out-of-scope edit -> complete() revalidates sub_repo (not non-git tmp_path!) and succeeds!
+    (sub_repo / "src" / "other.py").write_text("O = 1\n", encoding="utf-8")
+    r_ok = engine.complete("alice", "thr-cwd", "Verified in sub_repo.")
+    assert r_ok.ok is True and r_ok.state is not None and r_ok.state["status"] == "completed"
+
+
 def test_deprecated_command_arg_timeout_alignment_and_critic_artifact_bound() -> None:
     from deerflow_extension_api import ExtensionRuntimeDeps, ModelInvocationResult
 

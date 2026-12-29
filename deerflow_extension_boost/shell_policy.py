@@ -836,6 +836,10 @@ def _classify_date(args: list[str]) -> ShellClassification:
     for a in args:
         if a == "--":
             break
+        if a == "--iso-8601" or a.startswith("--iso-8601=") or re.fullmatch(
+            r"-I(?:date|hours|minutes|seconds|ns|s)?", a
+        ):
+            continue
         if a in ("--set", "-s") or a.startswith("--set=") or (
             a.startswith("-") and not a.startswith("--") and "s" in a[1:]
         ):

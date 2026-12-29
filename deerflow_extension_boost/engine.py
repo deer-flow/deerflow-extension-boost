@@ -842,6 +842,7 @@ class BoostEngine:
             state["artifacts"].pop("diff_scope_check", None)
             if target_phase == "plan":
                 state["artifacts"].pop("diff_scope_base_ref", None)
+                state["artifacts"].pop("diff_scope_cwd", None)
 
         previous = state["phase"]
         state["phase"] = target_phase
@@ -871,16 +872,28 @@ class BoostEngine:
 
         # Revalidate the live Git snapshot at completion time whenever enforce_diff_scope=True
         # and a git workspace is bound so post-check mutations in `verify` cannot slip past.
-        # Preserve `diff_scope_base_ref` across verification invalidations so committed changes
-        # against the requested base ref are never silently dropped.
+        # Preserve both `diff_scope_base_ref` and `diff_scope_cwd` across verification invalidations
+        # so completion revalidates the exact workspace and comparison base previously checked.
         if self.config.enforce_diff_scope:
             existing_scope = state["artifacts"].get("diff_scope_check")
             preserved_base = state["artifacts"].get("diff_scope_base_ref")
-            resolved_cwd = self._resolve_workspace_path(owner, thread_id)
+            preserved_cwd = state["artifacts"].get("diff_scope_cwd")
+            raw_cwd = (
+                existing_scope.get("cwd")
+                if isinstance(existing_scope, dict) and isinstance(existing_scope.get("cwd"), str)
+                else preserved_cwd
+            )
+            reval_cwd = (
+                Path(raw_cwd)
+                if isinstance(raw_cwd, str) and raw_cwd.strip()
+                else self._resolve_workspace_path(owner, thread_id)
+            )
             should_revalidate_git = (
-                isinstance(existing_scope, dict) and existing_scope.get("source") == "git"
-            ) or (resolved_cwd is not None and not isinstance(existing_scope, dict))
-            if should_revalidate_git and resolved_cwd is not None:
+                (isinstance(existing_scope, dict) and existing_scope.get("source") == "git")
+                or (isinstance(preserved_cwd, str) and bool(preserved_cwd.strip()))
+                or (reval_cwd is not None and not isinstance(existing_scope, dict))
+            )
+            if should_revalidate_git and reval_cwd is not None:
                 prev_base = (
                     existing_scope.get("base_ref")
                     if isinstance(existing_scope, dict) and existing_scope.get("base_ref")
@@ -891,7 +904,7 @@ class BoostEngine:
                     thread_id,
                     state,
                     changed_files=None,
-                    cwd=resolved_cwd,
+                    cwd=reval_cwd,
                     base_ref=prev_base if isinstance(prev_base, str) else None,
                 )
                 if reval_err is not None:
@@ -1217,6 +1230,7 @@ class BoostEngine:
         source = "explicit"
         head_commit: str | None = None
         snapshot_sha256 = ""
+        checked_cwd_str: str | None = None
         files_to_check: Sequence[str]
         if changed_files is not None:
             files_to_check = tuple(changed_files)
@@ -1246,6 +1260,7 @@ class BoostEngine:
             files_to_check = snapshot.files
             head_commit = snapshot.head_commit
             snapshot_sha256 = snapshot.snapshot_sha256
+            checked_cwd_str = snapshot.cwd
             source = "git"
 
         report = evaluate_diff_scope(
@@ -1270,6 +1285,7 @@ class BoostEngine:
         )
         record: dict[str, Any] = {
             "source": source,
+            "cwd": checked_cwd_str,
             "base_ref": base_ref,
             "head_commit": head_commit,
             "snapshot_sha256": snapshot_sha256,
@@ -1290,6 +1306,8 @@ class BoostEngine:
         }
         state["artifacts"]["diff_scope_check"] = record
         if source == "git":
+            if checked_cwd_str:
+                state["artifacts"]["diff_scope_cwd"] = checked_cwd_str
             if base_ref:
                 state["artifacts"]["diff_scope_base_ref"] = base_ref
             else:
