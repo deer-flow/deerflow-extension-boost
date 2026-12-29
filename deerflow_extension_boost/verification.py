@@ -719,10 +719,23 @@ def _parse_git_porcelain_z(payload: bytes) -> list[str]:
     return files
 
 
+def _posix_pgrp_alive(pgid: int) -> bool:
+    """Return True if any process remains alive in POSIX process group `pgid`."""
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
 def _terminate_process_tree(proc: subprocess.Popen[str]) -> tuple[str, str]:
     """Terminate a verification process and all of its descendants, then reap output."""
-    if proc.poll() is None:
-        if os.name == "nt":
+    if os.name == "nt":
+        if proc.poll() is None:
             try:
                 subprocess.run(
                     ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
@@ -736,27 +749,36 @@ def _terminate_process_tree(proc: subprocess.Popen[str]) -> tuple[str, str]:
                 proc.kill()
             except OSError:
                 pass
-        else:
+    else:
+        # Signal and escalate against the entire isolated process group independently of
+        # `proc.poll()`, so descendants that ignore SIGTERM after the parent exits are reaped.
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            if proc.poll() is None:
+                proc.terminate()
+        deadline = time.monotonic() + 0.25
+        while _posix_pgrp_alive(proc.pid) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        if _posix_pgrp_alive(proc.pid):
             try:
-                os.killpg(proc.pid, signal.SIGTERM)
+                os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
             except OSError:
-                proc.terminate()
-            deadline = time.monotonic() + 0.25
-            while proc.poll() is None and time.monotonic() < deadline:
-                time.sleep(0.02)
-            if proc.poll() is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                except OSError:
+                if proc.poll() is None:
                     proc.kill()
     try:
         out, err = proc.communicate(timeout=2.0)
         return _coerce_text(out), _coerce_text(err)
     except subprocess.TimeoutExpired:
+        if os.name != "nt":
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
         try:
             proc.kill()
         except OSError:
