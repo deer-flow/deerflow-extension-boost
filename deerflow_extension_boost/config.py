@@ -9,6 +9,7 @@ from typing import Any, Literal
 
 BoostProfile = Literal["standard", "strict"]
 EnforcementMode = Literal["block", "warn", "off"]
+ShellWriteGateMode = Literal["off", "smart", "block_all"]
 
 DEFAULT_REVIEW_PERSPECTIVES: tuple[str, ...] = (
     "architecture",
@@ -38,14 +39,19 @@ class ConfigValidationError(ValueError):
 class BoostConfig:
     enabled: bool = True
     storage_path: Path | None = None
+    workspace_root: Path | None = None
     default_profile: BoostProfile = "standard"
     enforcement: EnforcementMode = "block"
     block_writes_before_execute: bool = True
+    shell_write_gate: ShellWriteGateMode = "off"
     min_review_perspectives: int = 2
     review_perspectives: tuple[str, ...] = DEFAULT_REVIEW_PERSPECTIVES
     allowed_write_patterns: tuple[str, ...] = DEFAULT_ALLOWED_WRITE_PATTERNS
     extra_gated_tools: tuple[str, ...] = ()
     require_automated_verification: bool = False
+    require_verified_execution: bool = False
+    enforce_diff_scope: bool = False
+    verification_timeout_seconds: float = 120.0
     critic_enabled: bool = True
     critic_model_role: str | None = None
     critic_timeout_seconds: float = 25.0
@@ -72,6 +78,16 @@ def parse_boost_config(raw: Mapping[str, Any] | None) -> BoostConfig:
             raise ConfigValidationError("`storage_path` must be an absolute deployment-owned path.")
         storage_path = candidate
 
+    raw_workspace = data.get("workspace_root")
+    workspace_root: Path | None = None
+    if raw_workspace is not None:
+        if not isinstance(raw_workspace, str) or not raw_workspace.strip():
+            raise ConfigValidationError("`workspace_root` must be a non-empty string path when provided.")
+        ws_candidate = Path(raw_workspace.strip())
+        if not ws_candidate.is_absolute():
+            raise ConfigValidationError("`workspace_root` must be an absolute path when provided.")
+        workspace_root = ws_candidate
+
     default_profile = data.get("default_profile", "standard")
     if default_profile not in ("standard", "strict"):
         raise ConfigValidationError(f"Invalid `default_profile`: {default_profile!r}. Expected 'standard' or 'strict'.")
@@ -83,6 +99,12 @@ def parse_boost_config(raw: Mapping[str, Any] | None) -> BoostConfig:
     block_writes = data.get("block_writes_before_execute", True)
     if type(block_writes) is not bool:
         raise ConfigValidationError("`block_writes_before_execute` must be a boolean.")
+
+    shell_write_gate = data.get("shell_write_gate", "off")
+    if shell_write_gate not in ("off", "smart", "block_all"):
+        raise ConfigValidationError(
+            f"Invalid `shell_write_gate`: {shell_write_gate!r}. Expected 'off', 'smart', or 'block_all'."
+        )
 
     preset_min_reviews, preset_auto_verify = PROFILE_PRESETS[default_profile]
 
@@ -115,6 +137,21 @@ def parse_boost_config(raw: Mapping[str, Any] | None) -> BoostConfig:
     require_auto = data.get("require_automated_verification", preset_auto_verify)
     if type(require_auto) is not bool:
         raise ConfigValidationError("`require_automated_verification` must be a boolean.")
+
+    require_verified_exec = data.get("require_verified_execution", False)
+    if type(require_verified_exec) is not bool:
+        raise ConfigValidationError("`require_verified_execution` must be a boolean.")
+
+    enforce_diff_scope = data.get("enforce_diff_scope", False)
+    if type(enforce_diff_scope) is not bool:
+        raise ConfigValidationError("`enforce_diff_scope` must be a boolean.")
+
+    verify_timeout = data.get("verification_timeout_seconds", 120.0)
+    if isinstance(verify_timeout, bool) or not isinstance(verify_timeout, (int, float)):
+        raise ConfigValidationError("`verification_timeout_seconds` must be a number between 1 and 600.")
+    verify_timeout_float = float(verify_timeout)
+    if not (1.0 <= verify_timeout_float <= 600.0):
+        raise ConfigValidationError("`verification_timeout_seconds` must be between 1 and 600.")
 
     critic_enabled = data.get("critic_enabled", True)
     if type(critic_enabled) is not bool:
@@ -149,14 +186,19 @@ def parse_boost_config(raw: Mapping[str, Any] | None) -> BoostConfig:
     return BoostConfig(
         enabled=enabled,
         storage_path=storage_path,
+        workspace_root=workspace_root,
         default_profile=default_profile,
         enforcement=enforcement,
         block_writes_before_execute=block_writes,
+        shell_write_gate=shell_write_gate,
         min_review_perspectives=min_reviews,
         review_perspectives=review_perspectives,
         allowed_write_patterns=allowed_write_patterns,
         extra_gated_tools=extra_gated_tools,
         require_automated_verification=require_auto,
+        require_verified_execution=require_verified_exec,
+        enforce_diff_scope=enforce_diff_scope,
+        verification_timeout_seconds=verify_timeout_float,
         critic_enabled=critic_enabled,
         critic_model_role=critic_model_role,
         critic_timeout_seconds=critic_timeout_float,

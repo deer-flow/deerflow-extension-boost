@@ -8,7 +8,12 @@ from typing import Any
 
 from deerflow_extension_api import ExtensionInstall, ExtensionRegistry, extension
 
-from deerflow_extension_boost.config import BoostConfig, ConfigValidationError, parse_boost_config
+from deerflow_extension_boost.config import (
+    BoostConfig,
+    ConfigValidationError,
+    ShellWriteGateMode,
+    parse_boost_config,
+)
 from deerflow_extension_boost.critic import (
     CriticBatchResult,
     CriticFailure,
@@ -33,15 +38,33 @@ from deerflow_extension_boost.middleware import (
     BoostTaskLifecycle,
     BoostWriteGateMiddleware,
     clear_active_engine,
+    extract_shell_command,
     get_active_engine,
     register_active_engine,
 )
 from deerflow_extension_boost.plugin import PLUGIN_NAMESPACE, BoostService, build_plugin_contribution
 from deerflow_extension_boost.sanitize import matches_allowed_write_path, redact_secrets, sanitize_text
+from deerflow_extension_boost.shell_policy import (
+    SHELL_TOOL_NAMES,
+    ShellClassification,
+    classify_shell_command,
+    is_shell_tool,
+)
 from deerflow_extension_boost.storage import BoostStore, MemoryBoostStore, SqliteBoostStore
+from deerflow_extension_boost.verification import (
+    DiffScopeReport,
+    DiffScopeSnapshot,
+    VerificationCommandError,
+    VerificationEvidence,
+    collect_git_changed_files,
+    evaluate_diff_scope,
+    execute_verification_command,
+    parse_verification_argv,
+)
 
 __all__ = [
     "PLUGIN_NAMESPACE",
+    "SHELL_TOOL_NAMES",
     "ActionResult",
     "BoostConfig",
     "BoostEngine",
@@ -59,20 +82,33 @@ __all__ = [
     "ConfigValidationError",
     "CriticBatchResult",
     "CriticFailure",
+    "DiffScopeReport",
+    "DiffScopeSnapshot",
     "GateCheck",
     "MemoryBoostStore",
+    "ShellClassification",
+    "ShellWriteGateMode",
     "SqliteBoostStore",
+    "VerificationCommandError",
+    "VerificationEvidence",
     "WriteGateDecision",
     "build_critic_messages",
     "build_plugin_contribution",
+    "classify_shell_command",
     "clear_active_engine",
+    "collect_git_changed_files",
     "create_boost_runtime",
+    "evaluate_diff_scope",
+    "execute_verification_command",
+    "extract_shell_command",
     "get_active_engine",
     "install",
     "is_gated_write_tool",
+    "is_shell_tool",
     "matches_allowed_write_path",
     "parse_boost_config",
     "parse_critic_payload",
+    "parse_verification_argv",
     "redact_secrets",
     "register_active_engine",
     "run_independent_critic_review",
@@ -104,7 +140,8 @@ def create_boost_runtime(
     else:
         chosen_store = MemoryBoostStore()
 
-    engine = BoostEngine(parsed, chosen_store, workspace_root=workspace_root)
+    resolved_ws = workspace_root or (str(parsed.workspace_root) if parsed.workspace_root else None)
+    engine = BoostEngine(parsed, chosen_store, workspace_root=resolved_ws)
     service = BoostService()
     return BoostRuntime(config=parsed, store=chosen_store, engine=engine, service=service)
 

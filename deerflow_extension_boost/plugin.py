@@ -45,7 +45,7 @@ def build_plugin_contribution(
     engine: BoostEngine,
     service: BoostService,
 ) -> PluginContribution:
-    """Build the DeerFlow PluginContribution exposing 13 Boost ModelTools and 3 BackendActions."""
+    """Build the DeerFlow PluginContribution exposing 15 Boost ModelTools and 3 BackendActions."""
 
     def _require_owner_thread(ctx: ToolContext) -> tuple[str, str]:
         owner = (ctx.principal.user_id or "").strip()
@@ -139,6 +139,8 @@ def build_plugin_contribution(
 
     async def handle_record_verification(payload: Mapping[str, Any], ctx: ToolContext) -> PluginToolResult:
         owner, thread_id = _require_owner_thread(ctx)
+        raw_exit_code = payload.get("exit_code")
+        exit_code = raw_exit_code if type(raw_exit_code) is int else None
         res = await asyncio.to_thread(
             engine.record_verification,
             owner,
@@ -147,6 +149,37 @@ def build_plugin_contribution(
             _as_str(payload.get("command")),
             _as_str(payload.get("status")),  # type: ignore[arg-type]
             _as_str(payload.get("summary")),
+            exit_code=exit_code,
+        )
+        return _wrap_result(res)
+
+    async def handle_run_verification(payload: Mapping[str, Any], ctx: ToolContext) -> PluginToolResult:
+        owner, thread_id = _require_owner_thread(ctx)
+        raw_timeout = payload.get("timeout_seconds")
+        timeout_val = (
+            float(raw_timeout)
+            if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool)
+            else None
+        )
+        res = await asyncio.to_thread(
+            engine.run_verification,
+            owner,
+            thread_id,
+            _as_str(payload.get("kind")),  # type: ignore[arg-type]
+            _as_str(payload.get("command")),
+            timeout_seconds=timeout_val,
+        )
+        return _wrap_result(res)
+
+    async def handle_check_diff_scope(payload: Mapping[str, Any], ctx: ToolContext) -> PluginToolResult:
+        owner, thread_id = _require_owner_thread(ctx)
+        raw_base = payload.get("base_ref")
+        base_ref = raw_base.strip() if isinstance(raw_base, str) and raw_base.strip() else None
+        res = await asyncio.to_thread(
+            engine.check_diff_scope,
+            owner,
+            thread_id,
+            base_ref=base_ref,
         )
         return _wrap_result(res)
 
@@ -326,7 +359,7 @@ def build_plugin_contribution(
         ),
         ModelTool(
             "boost_record_verification",
-            "Record an actual verification run (test|typecheck|lint|build|manual) during `verify`.",
+            "Record a verification run (test|typecheck|lint|build|manual) during `verify`.",
             {
                 "type": "object",
                 "properties": {
@@ -334,11 +367,47 @@ def build_plugin_contribution(
                     "command": {"type": "string", "maxLength": 400},
                     "status": {"type": "string", "enum": ["passed", "failed", "skipped"]},
                     "summary": {"type": "string", "maxLength": 2000},
+                    "exit_code": {"type": "integer"},
                 },
                 "required": ["kind", "command", "status", "summary"],
                 "additionalProperties": False,
             },
             handle_record_verification,
+            response_format="content_and_artifact",
+        ),
+        ModelTool(
+            "boost_run_verification",
+            (
+                "Execute a real automated verification command (test|typecheck|lint|build) in the configured "
+                "workspace and record tamper-evident exit code, duration, SHA-256 digest, and redacted output."
+            ),
+            {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "enum": ["test", "typecheck", "lint", "build"]},
+                    "command": {"type": "string", "maxLength": 400},
+                    "timeout_seconds": {"type": "number", "minimum": 1, "maximum": 600},
+                },
+                "required": ["kind", "command"],
+                "additionalProperties": False,
+            },
+            handle_run_verification,
+            response_format="content_and_artifact",
+        ),
+        ModelTool(
+            "boost_check_diff_scope",
+            (
+                "Inspect real git modified/untracked files in the configured workspace and verify they stay "
+                "within the `touched_areas` declared in `boost_record_execution`."
+            ),
+            {
+                "type": "object",
+                "properties": {
+                    "base_ref": {"type": "string", "maxLength": 120},
+                },
+                "additionalProperties": False,
+            },
+            handle_check_diff_scope,
             response_format="content_and_artifact",
         ),
         ModelTool(
@@ -396,6 +465,14 @@ def build_plugin_contribution(
     fields = (
         SettingsField("default_profile", "Default Profile", "string", engine.config.default_profile),
         SettingsField("enforcement", "Write Gate Enforcement", "string", engine.config.enforcement),
+        SettingsField("shell_write_gate", "Shell Write Gate Mode", "string", engine.config.shell_write_gate),
+        SettingsField(
+            "require_verified_execution",
+            "Require Executed Verification Evidence",
+            "boolean",
+            engine.config.require_verified_execution,
+        ),
+        SettingsField("enforce_diff_scope", "Enforce Git Diff Scope", "boolean", engine.config.enforce_diff_scope),
         SettingsField("critic_enabled", "Independent Critic Enabled", "boolean", engine.config.critic_enabled),
     )
 

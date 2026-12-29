@@ -27,9 +27,7 @@ def _make_request(
     *,
     user_id: str = "alice",
 ) -> SimpleNamespace:
-    runtime = SimpleNamespace(
-        context={EXTENSION_TASK_STORE_KEY: task_store, "user_id": user_id}
-    )
+    runtime = SimpleNamespace(context={EXTENSION_TASK_STORE_KEY: task_store, "user_id": user_id})
     return SimpleNamespace(tool_call={"name": tool_name, "args": args}, runtime=runtime)
 
 
@@ -247,3 +245,116 @@ def test_guardrail_provider_fail_closed_missing_context_subagent_and_extra_tools
     )
     assert corrupt_denied.allow is False
     assert corrupt_denied.reasons[0].code == "boost.write_gate.blocked"
+
+
+def test_guardrail_provider_smart_and_block_all_shell_write_gate() -> None:
+    store = MemoryBoostStore()
+    engine = BoostEngine(
+        parse_boost_config({"enforcement": "block", "shell_write_gate": "smart"}),
+        store,
+        workspace_root="D:/repo",
+    )
+    engine.start("alice", "thread-shell", "Audit retry backoff")
+    provider = BoostGuardrailProvider(engine)
+
+    # Read-only shell exploration is allowed during explore
+    ro = provider.evaluate(
+        SimpleNamespace(
+            tool_name="bash",
+            tool_input={"command": "git status && rg 'retry' src/"},
+            user_id="alice",
+            thread_id="thread-shell",
+            is_subagent=False,
+        )
+    )
+    assert ro.allow is True
+
+    # Mutating shell redirect is blocked with boost.write_gate.shell_blocked (lead & subagent)
+    mut = provider.evaluate(
+        SimpleNamespace(
+            tool_name="bash",
+            tool_input={"command": "echo hacked > src/retry.py"},
+            user_id="alice",
+            thread_id="thread-shell",
+            is_subagent=True,
+        )
+    )
+    assert mut.allow is False
+    assert mut.reasons[0].code == "boost.write_gate.shell_blocked"
+    assert "shell.output_redirection" in mut.reasons[0].message
+
+    # Missing command payload fails closed
+    empty_cmd = provider.evaluate(
+        SimpleNamespace(
+            tool_name="execute_command",
+            tool_input={},
+            user_id="alice",
+            thread_id="thread-shell",
+            is_subagent=False,
+        )
+    )
+    assert empty_cmd.allow is False
+    assert empty_cmd.reasons[0].code == "boost.write_gate.shell_blocked"
+
+    # Missing thread_id on shell tool fails closed when shell_write_gate is enabled
+    no_thread = provider.evaluate(
+        SimpleNamespace(
+            tool_name="bash",
+            tool_input={"command": "git status"},
+            user_id="alice",
+            thread_id=None,
+            is_subagent=False,
+        )
+    )
+    assert no_thread.allow is False
+    assert no_thread.reasons[0].code == "boost.write_gate.missing_thread_id"
+
+    # Non-Boost thread can still run mutating shell commands untouched
+    non_boost = provider.evaluate(
+        SimpleNamespace(
+            tool_name="bash",
+            tool_input={"command": "rm -f tmp.txt"},
+            user_id="alice",
+            thread_id="thread-other",
+            is_subagent=False,
+        )
+    )
+    assert non_boost.allow is True
+
+    # Once advanced to execute, mutating shell commands are unblocked
+    engine.record_explore("alice", "thread-shell", "Checked retry loop.")
+    engine.advance("alice", "thread-shell")
+    engine.record_plan("alice", "thread-shell", "Cap delay.", ["Unit tests pass"])
+    engine.advance("alice", "thread-shell")
+    engine.record_review("alice", "thread-shell", "architecture", "pass", "Clean.")
+    engine.record_review("alice", "thread-shell", "security", "pass", "Safe.")
+    engine.advance("alice", "thread-shell")
+    after_exec = provider.evaluate(
+        SimpleNamespace(
+            tool_name="bash",
+            tool_input={"command": "sed -i 's/a/b/' src/retry.py"},
+            user_id="alice",
+            thread_id="thread-shell",
+            is_subagent=False,
+        )
+    )
+    assert after_exec.allow is True
+
+    # block_all mode blocks even read-only shell commands during explore
+    strict_engine = BoostEngine(
+        parse_boost_config({"enforcement": "block", "shell_write_gate": "block_all"}),
+        MemoryBoostStore(),
+    )
+    strict_engine.start("alice", "thread-all", "Strict lock")
+    strict_provider = BoostGuardrailProvider(strict_engine)
+    ro_blocked = strict_provider.evaluate(
+        SimpleNamespace(
+            tool_name="bash",
+            tool_input={"command": "git status"},
+            user_id="alice",
+            thread_id="thread-all",
+            is_subagent=False,
+        )
+    )
+    assert ro_blocked.allow is False
+    assert ro_blocked.reasons[0].code == "boost.write_gate.shell_blocked"

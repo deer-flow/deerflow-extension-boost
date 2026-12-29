@@ -22,6 +22,7 @@ from deerflow_extension_api import (
 
 from deerflow_extension_boost.config import parse_boost_config
 from deerflow_extension_boost.engine import BoostEngine, WriteGateDecision, is_gated_write_tool
+from deerflow_extension_boost.shell_policy import is_shell_tool
 from deerflow_extension_boost.storage import MemoryBoostStore, SqliteBoostStore
 
 try:
@@ -35,6 +36,7 @@ logger = logging.getLogger(__name__)
 
 _PATCH_PATH_RE = re.compile(r"^(?:\+\+\+\s+b/|\*\*\*\s+(?:Update|Add|Delete)\s+File:\s+)(.+)$", re.MULTILINE)
 _DIRECT_PATH_KEYS = ("file_path", "filePath", "path", "target_file", "targetFile", "filename")
+_SHELL_COMMAND_KEYS = ("command", "cmd", "command_line", "commandLine", "script", "input")
 
 _ACTIVE_ENGINE_LOCK = Lock()
 _ACTIVE_ENGINE: BoostEngine | None = None
@@ -121,6 +123,17 @@ def extract_target_file_path(args: Mapping[str, Any] | None) -> str | None:
             match = _PATCH_PATH_RE.search(patch_val)
             if match:
                 return match.group(1).strip()
+    return None
+
+
+def extract_shell_command(args: Mapping[str, Any] | None) -> str | None:
+    """Extract a shell command string from a tool call argument mapping, if present."""
+    if not args:
+        return None
+    for key in _SHELL_COMMAND_KEYS:
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
     return None
 
 
@@ -212,7 +225,10 @@ class BoostWriteGateMiddleware(_BaseMiddleware):
 
         owner, thread_id = scope
         tool_name, file_path = extract_tool_call_details(request)
-        decision = self._engine.evaluate_write_gate(owner, thread_id, tool_name, file_path)
+        tool_call = getattr(request, "tool_call", None)
+        args = tool_call.get("args") if isinstance(tool_call, Mapping) else getattr(request, "args", None)
+        command = extract_shell_command(args if isinstance(args, Mapping) else None)
+        decision = self._engine.evaluate_write_gate(owner, thread_id, tool_name, file_path, command=command)
         if decision.action == "block":
             if self._observational:
                 logger.warning("[observational] %s", decision.reason)
@@ -280,6 +296,7 @@ class BoostGuardrailProvider:
         *,
         storage_path: str | None = None,
         enforcement: str | None = None,
+        shell_write_gate: str | None = None,
         allowed_write_patterns: Sequence[str] | None = None,
         extra_gated_tools: Sequence[str] | None = None,
         workspace_root: str | None = None,
@@ -287,12 +304,14 @@ class BoostGuardrailProvider:
     ) -> None:
         self._explicit_engine = engine
         self._fail_closed_on_missing_context = fail_closed_on_missing_context
+        self._shell_write_gate = shell_write_gate or "off"
         self._extra_gated_tools: tuple[str, ...] = tuple(
             t.strip().lower() for t in (extra_gated_tools or ()) if isinstance(t, str) and t.strip()
         )
         if engine is None and (
             storage_path is not None
             or enforcement is not None
+            or shell_write_gate is not None
             or allowed_write_patterns
             or self._extra_gated_tools
         ):
@@ -301,6 +320,8 @@ class BoostGuardrailProvider:
                 raw_cfg["storage_path"] = storage_path
             if enforcement is not None:
                 raw_cfg["enforcement"] = enforcement
+            if shell_write_gate is not None:
+                raw_cfg["shell_write_gate"] = shell_write_gate
             if allowed_write_patterns is not None:
                 raw_cfg["allowed_write_patterns"] = list(allowed_write_patterns)
             if self._extra_gated_tools:
@@ -316,9 +337,13 @@ class BoostGuardrailProvider:
         tool_name = str(getattr(request, "tool_name", "") or "")
         engine = self._resolve_engine()
         extra_tools = engine.config.extra_gated_tools if engine is not None else self._extra_gated_tools
+        shell_mode = engine.config.shell_write_gate if engine is not None else self._shell_write_gate
 
+        is_protected = is_gated_write_tool(tool_name, extra_tools) or (
+            shell_mode != "off" and is_shell_tool(tool_name)
+        )
         # Non-protected tools (read tools, boost_* tools, etc.) always pass.
-        if not is_gated_write_tool(tool_name, extra_tools):
+        if not is_protected:
             return BoostGuardrailDecision(
                 allow=True,
                 policy_id=self.policy_id,
@@ -375,15 +400,17 @@ class BoostGuardrailProvider:
 
         owner = _non_empty_str(getattr(request, "user_id", None)) or "default"
         tool_input = getattr(request, "tool_input", None)
-        file_path = extract_target_file_path(tool_input if isinstance(tool_input, Mapping) else None)
+        input_map = tool_input if isinstance(tool_input, Mapping) else None
+        file_path = extract_target_file_path(input_map)
+        command = extract_shell_command(input_map)
 
-        decision = engine.evaluate_write_gate(owner, thread_id, tool_name, file_path)
+        decision = engine.evaluate_write_gate(owner, thread_id, tool_name, file_path, command=command)
         if decision.action == "block":
             return BoostGuardrailDecision(
                 allow=False,
                 reasons=[
                     BoostGuardrailReason(
-                        code="boost.write_gate.blocked",
+                        code=decision.code or "boost.write_gate.blocked",
                         message=decision.reason or "Write blocked before Boost execute phase.",
                     )
                 ],
