@@ -32,11 +32,13 @@ SHELL_TOOL_NAMES: frozenset[str] = frozenset(
 
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 
-# Benign wrapper prefixes that forward execution to the next token.
-_BENIGN_WRAPPERS: frozenset[str] = frozenset({"command", "time", "nohup"})
+# Benign wrapper prefixes that forward execution to the next token without writing files.
+_BENIGN_WRAPPERS: frozenset[str] = frozenset({"command", "time"})
 
 # Commands that are strictly read-only inspection / formatting / text-processing utilities
 # (when not combined with file redirections, which are caught before per-command checks).
+# Tools with code-execution flags (`rg --pre`, `fd -x`) or arbitrary project code execution
+# (`pytest`, `mypy`, etc.) are intentionally excluded and handled explicitly below.
 _ALWAYS_READONLY_COMMANDS: frozenset[str] = frozenset(
     {
         "ls",
@@ -49,11 +51,8 @@ _ALWAYS_READONLY_COMMANDS: frozenset[str] = frozenset(
         "grep",
         "egrep",
         "fgrep",
-        "rg",
         "ag",
         "ack",
-        "fd",
-        "fdfind",
         "tree",
         "stat",
         "file",
@@ -101,6 +100,13 @@ _ALWAYS_READONLY_COMMANDS: frozenset[str] = frozenset(
         "bat",
         "less",
         "more",
+    }
+)
+
+# Test runners and Python-plugin linters/typecheckers that execute arbitrary repository code
+# (e.g. conftest.py, fixtures, plugins) and write caches, so they are denied fail-closed before 'execute'.
+_CODE_EXEC_COMMANDS: frozenset[str] = frozenset(
+    {
         "pytest",
         "py.test",
         "mypy",
@@ -535,6 +541,17 @@ def _classify_single_segment(segment: str) -> ShellClassification:
             matched_rule=f"shell.write_cmd.{cmd}",
         )
 
+    if cmd in _CODE_EXEC_COMMANDS:
+        return ShellClassification(
+            readonly=False,
+            category="write",
+            reason=(
+                f"Shell command {cmd!r} executes repository code/plugins or writes caches "
+                "and is blocked fail-closed before 'execute'."
+            ),
+            matched_rule=f"shell.code_exec.{cmd}",
+        )
+
     if cmd in _ALWAYS_READONLY_COMMANDS:
         return ShellClassification(
             readonly=True,
@@ -542,6 +559,12 @@ def _classify_single_segment(segment: str) -> ShellClassification:
             reason=f"Read-only command {cmd!r} allowed.",
             matched_rule=f"shell.readonly.{cmd}",
         )
+
+    if cmd == "rg":
+        return _classify_rg(args)
+
+    if cmd in ("fd", "fdfind"):
+        return _classify_fd(cmd, args)
 
     if cmd == "sort":
         if any(a in ("-o", "--output") or a.startswith("--output=") for a in args):
@@ -731,6 +754,30 @@ def _classify_xargs(args: list[str]) -> ShellClassification:
     )
 
 
+def _classify_rg(args: list[str]) -> ShellClassification:
+    for a in args:
+        if a in ("--pre", "--pre-glob") or a.startswith(("--pre=", "--pre-glob=")):
+            return ShellClassification(
+                False,
+                "write",
+                "`rg --pre` executes an arbitrary preprocessor command and is blocked before 'execute'.",
+                "shell.write.rg_pre",
+            )
+    return ShellClassification(True, "readonly", "Read-only `rg` search allowed.", "shell.readonly.rg")
+
+
+def _classify_fd(cmd: str, args: list[str]) -> ShellClassification:
+    for a in args:
+        if a in ("-x", "-X", "--exec", "--exec-batch") or a.startswith(("--exec=", "--exec-batch=")):
+            return ShellClassification(
+                False,
+                "write",
+                f"`{cmd} {a}` executes commands per match and is blocked before 'execute'.",
+                "shell.write.fd_exec",
+            )
+    return ShellClassification(True, "readonly", f"Read-only `{cmd}` search allowed.", f"shell.readonly.{cmd}")
+
+
 def _classify_git(args: list[str]) -> ShellClassification:
     idx = 0
     while idx < len(args) and args[idx].startswith("-"):
@@ -744,6 +791,13 @@ def _classify_git(args: list[str]) -> ShellClassification:
                 "`git -c` config overrides can execute hooks/aliases and are blocked before 'execute'.",
                 "shell.write.git.config_override",
             )
+        if flag == "--exec-path" or flag.startswith("--exec-path="):
+            return ShellClassification(
+                False,
+                "write",
+                "`git --exec-path` overrides executable lookup and is blocked before 'execute'.",
+                "shell.write.git.exec_flag",
+            )
         idx += 1
         if flag in _GIT_GLOBAL_VALUE_FLAGS and idx < len(args):
             idx += 1
@@ -752,6 +806,18 @@ def _classify_git(args: list[str]) -> ShellClassification:
 
     sub = args[idx].lower()
     sub_args = args[idx + 1 :]
+
+    if any(
+        a in ("--ext-diff", "--textconv", "--upload-pack")
+        or a.startswith(("--ext-diff=", "--textconv=", "--upload-pack="))
+        for a in sub_args
+    ):
+        return ShellClassification(
+            False,
+            "write",
+            f"`git {sub}` with external diff/textconv/upload-pack helper is blocked before 'execute'.",
+            "shell.write.git.exec_flag",
+        )
 
     if any(a == "--output" or a.startswith("--output=") for a in sub_args):
         return ShellClassification(
@@ -869,7 +935,16 @@ def _classify_ruff(args: list[str]) -> ShellClassification:
                 "`ruff check` with `--fix` or `--output-file` writes files and is blocked before 'execute'.",
                 "shell.write.ruff_fix",
             )
-        return ShellClassification(True, "readonly", "Read-only `ruff check` allowed.", "shell.readonly.ruff_check")
+        if "--no-cache" not in rest and "-n" not in rest:
+            return ShellClassification(
+                False,
+                "write",
+                "`ruff check` writes `.ruff_cache` unless `--no-cache` (`-n`) is passed.",
+                "shell.write.ruff_cache",
+            )
+        return ShellClassification(
+            True, "readonly", "Read-only `ruff check --no-cache` allowed.", "shell.readonly.ruff_check"
+        )
     if sub == "format":
         if "--check" in rest or "--diff" in rest:
             return ShellClassification(
@@ -893,7 +968,13 @@ def _classify_python(args: list[str]) -> ShellClassification:
         mod_args = args[2:]
         if mod in ("pytest", "unittest", "mypy", "flake8", "pylint", "pyright"):
             return ShellClassification(
-                True, "readonly", f"Read-only `python -m {mod}` allowed.", f"shell.readonly.python_m.{mod}"
+                False,
+                "write",
+                (
+                    f"`python -m {mod}` executes repository code/plugins or writes caches "
+                    "and is blocked fail-closed before 'execute'."
+                ),
+                f"shell.code_exec.python_m.{mod}",
             )
         if mod == "ruff":
             return _classify_ruff(mod_args)
@@ -923,14 +1004,32 @@ def _classify_uv(args: list[str]) -> ShellClassification:
     if sub == "pip" and rest and rest[0] in ("list", "show", "freeze", "check"):
         return ShellClassification(True, "readonly", f"Read-only `uv pip {rest[0]}` allowed.", "shell.readonly.uv_pip")
     if sub == "run" and rest:
-        # Skip `uv run` flags like `--no-sync`, `--project <dir>`, `--directory <dir>`
+        # `uv run` mutates the virtual environment unless `--no-sync` is passed and no package install flags are used.
         idx = 0
-        val_flags = {"--project", "--directory", "--python", "--with", "-p"}
+        has_no_sync = False
+        val_flags = {"--project", "--directory", "--python", "-p"}
+        mutating_flags = {"--with", "--with-editable", "--from", "--refresh", "--reinstall"}
         while idx < len(rest) and rest[idx].startswith("-"):
             f = rest[idx]
+            if f in mutating_flags or any(f.startswith(f"{mf}=") for mf in mutating_flags):
+                return ShellClassification(
+                    False,
+                    "write",
+                    f"`uv run {f}` can install or modify packages and is blocked before 'execute'.",
+                    "shell.write.uv.run_sync",
+                )
+            if f == "--no-sync":
+                has_no_sync = True
             idx += 1
             if f in val_flags and idx < len(rest):
                 idx += 1
+        if not has_no_sync:
+            return ShellClassification(
+                False,
+                "write",
+                "`uv run` without `--no-sync` can mutate the environment and is blocked before 'execute'.",
+                "shell.write.uv.run_sync",
+            )
         if idx < len(rest):
             inner = " ".join(shlex.quote(t) for t in rest[idx:])
             return _classify_single_segment(inner)
@@ -946,12 +1045,12 @@ def _classify_js_pkg_manager(cmd: str, args: list[str]) -> ShellClassification:
     if not args or args[0] in ("--version", "-v", "list", "ls", "outdated", "why"):
         return ShellClassification(True, "readonly", f"Read-only `{cmd}` inspection allowed.", f"shell.readonly.{cmd}")
     sub = args[0]
-    if sub in ("test", "typecheck", "lint", "check"):
-        return ShellClassification(True, "readonly", f"Read-only `{cmd} {sub}` allowed.", f"shell.readonly.{cmd}.{sub}")
-    if sub == "run" and len(args) >= 2 and args[1] in ("test", "lint", "typecheck", "check", "format"):
-        # Note: `format` in package.json often means `prettier --check`; reject `format:write` / `lint:fix`.
+    if sub in ("test", "typecheck", "lint", "check", "run"):
         return ShellClassification(
-            True, "readonly", f"Read-only `{cmd} run {args[1]}` allowed.", f"shell.readonly.{cmd}.run_{args[1]}"
+            False,
+            "write",
+            f"`{cmd} {sub}` executes arbitrary package scripts and is blocked fail-closed before 'execute'.",
+            f"shell.code_exec.{cmd}.{sub}",
         )
     return ShellClassification(
         False,
@@ -962,14 +1061,19 @@ def _classify_js_pkg_manager(cmd: str, args: list[str]) -> ShellClassification:
 
 
 def _classify_cargo(args: list[str]) -> ShellClassification:
-    if not args or args[0] in ("--version", "-V", "metadata", "tree", "check", "test"):
-        return ShellClassification(True, "readonly", "Read-only `cargo` check/test allowed.", "shell.readonly.cargo")
+    if not args or args[0] in ("--version", "-V", "metadata", "tree"):
+        return ShellClassification(True, "readonly", "Read-only `cargo` metadata allowed.", "shell.readonly.cargo")
     sub = args[0]
-    if sub == "clippy" and "--fix" not in args:
-        return ShellClassification(True, "readonly", "Read-only `cargo clippy` allowed.", "shell.readonly.cargo.clippy")
     if sub == "fmt" and "--check" in args:
         return ShellClassification(
             True, "readonly", "Read-only `cargo fmt --check` allowed.", "shell.readonly.cargo.fmt"
+        )
+    if sub in ("check", "test", "clippy"):
+        return ShellClassification(
+            False,
+            "write",
+            f"`cargo {sub}` compiles build scripts/tests and writes target artifacts; blocked before 'execute'.",
+            f"shell.code_exec.cargo.{sub}",
         )
     return ShellClassification(
         False,
@@ -980,8 +1084,15 @@ def _classify_cargo(args: list[str]) -> ShellClassification:
 
 
 def _classify_go(args: list[str]) -> ShellClassification:
-    if not args or args[0] in ("version", "env", "list", "vet", "test"):
-        return ShellClassification(True, "readonly", "Read-only `go` inspection/test allowed.", "shell.readonly.go")
+    if not args or args[0] in ("version", "env", "list"):
+        return ShellClassification(True, "readonly", "Read-only `go` inspection allowed.", "shell.readonly.go")
+    if args[0] in ("vet", "test"):
+        return ShellClassification(
+            False,
+            "write",
+            f"`go {args[0]}` executes repository tests/analysis and writes build cache; blocked before 'execute'.",
+            f"shell.code_exec.go.{args[0]}",
+        )
     return ShellClassification(
         False, "write", f"`go {args[0]}` is not allowlisted as read-only before 'execute'.", f"shell.write.go.{args[0]}"
     )

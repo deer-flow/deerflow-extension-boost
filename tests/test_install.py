@@ -96,7 +96,7 @@ def test_full_host_plugin_lifecycle_and_backend_action_authz(tmp_path: Path) -> 
 
     contrib = reg.plugins[0]
     assert contrib.namespace == PLUGIN_NAMESPACE
-    assert len(contrib.tools) == 13
+    assert len(contrib.tools) == 15
     assert len(contrib.backend) == 3
 
     # Verify middleware placement
