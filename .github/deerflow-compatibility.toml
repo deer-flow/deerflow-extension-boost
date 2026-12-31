@@ -1,0 +1,3 @@
+# Reviewed host policy for ordinary CI, version candidates and release tags.
+host_ref = "v2.2.0"
+required_stable_refs = []

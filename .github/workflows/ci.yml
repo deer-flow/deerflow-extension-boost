@@ -7,17 +7,35 @@ on:
   schedule:
     - cron: '17 3 * * 1'
   workflow_dispatch:
+    inputs:
+      verify_release_candidate:
+        description: Verify the reviewed main tree as a fresh release candidate (no publishing)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
-  compatible-release:
-    uses: deer-flow/deer-flow-devops/.github/workflows/extension-reusable-ci.yml@789f6a5fe02e304e734d05202696fe4a40d91724
+  shared-ci:
+    permissions:
+      contents: read
+    uses: deer-flow/deer-flow-devops/.github/workflows/extension-channel-ci-v1.yml@ci-v1
     with:
-      host_ref: v2.2.0
-  current-main:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    uses: deer-flow/deer-flow-devops/.github/workflows/extension-reusable-ci.yml@789f6a5fe02e304e734d05202696fe4a40d91724
-    with:
-      host_ref: main
+      verify_release_candidate: ${{ github.event_name == 'workflow_dispatch' && inputs.verify_release_candidate }}
+      current_main_on_pr: false
+
+  # Keep the existing required GitHub check identity while the reusable CI
+  # now nests the integration job beneath shared-ci. A skipped, failed or
+  # cancelled shared workflow must not satisfy the legacy branch gate.
+  compatible-release-gate:
+    name: compatible-release / integration
+    needs: shared-ci
+    if: ${{ always() && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Require successful shared CI
+        env:
+          SHARED_CI_RESULT: ${{ needs.shared-ci.result }}
+        run: test "$SHARED_CI_RESULT" = success
