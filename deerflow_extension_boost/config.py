@@ -51,7 +51,8 @@ class BoostConfig:
     require_automated_verification: bool = False
     require_verified_execution: bool = False
     enforce_diff_scope: bool = False
-    verification_timeout_seconds: float = 120.0
+    verification_timeout_seconds: float = 25.0
+    verification_profiles: tuple[tuple[str, tuple[str, ...]], ...] = ()
     critic_enabled: bool = True
     critic_model_role: str | None = None
     critic_timeout_seconds: float = 25.0
@@ -146,12 +147,14 @@ def parse_boost_config(raw: Mapping[str, Any] | None) -> BoostConfig:
     if type(enforce_diff_scope) is not bool:
         raise ConfigValidationError("`enforce_diff_scope` must be a boolean.")
 
-    verify_timeout = data.get("verification_timeout_seconds", 120.0)
+    verify_timeout = data.get("verification_timeout_seconds", 25.0)
     if isinstance(verify_timeout, bool) or not isinstance(verify_timeout, (int, float)):
-        raise ConfigValidationError("`verification_timeout_seconds` must be a number between 1 and 600.")
+        raise ConfigValidationError("`verification_timeout_seconds` must be a number between 1 and 25.")
     verify_timeout_float = float(verify_timeout)
-    if not (1.0 <= verify_timeout_float <= 600.0):
-        raise ConfigValidationError("`verification_timeout_seconds` must be between 1 and 600.")
+    if not (1.0 <= verify_timeout_float <= 25.0):
+        raise ConfigValidationError("`verification_timeout_seconds` must be between 1 and 25.")
+
+    verification_profiles = _parse_verification_profiles(data.get("verification_profiles"))
 
     critic_enabled = data.get("critic_enabled", True)
     if type(critic_enabled) is not bool:
@@ -199,6 +202,7 @@ def parse_boost_config(raw: Mapping[str, Any] | None) -> BoostConfig:
         require_verified_execution=require_verified_exec,
         enforce_diff_scope=enforce_diff_scope,
         verification_timeout_seconds=verify_timeout_float,
+        verification_profiles=verification_profiles,
         critic_enabled=critic_enabled,
         critic_model_role=critic_model_role,
         critic_timeout_seconds=critic_timeout_float,
@@ -234,3 +238,29 @@ def _parse_str_tuple(
     if not allow_empty and not items:
         raise ConfigValidationError(f"`{field_name}` must contain at least one entry.")
     return tuple(items)
+
+
+def _parse_verification_profiles(raw: Any) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """Validate operator-pinned named verification commands (`{profile_name: [argv0, ...]}`)."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, Mapping):
+        raise ConfigValidationError("`verification_profiles` must be a mapping of profile name to argv list.")
+    profiles: list[tuple[str, tuple[str, ...]]] = []
+    for raw_name, raw_argv in raw.items():
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            raise ConfigValidationError("`verification_profiles` keys must be non-empty strings.")
+        name = raw_name.strip().lower()
+        if not isinstance(raw_argv, (list, tuple)) or not raw_argv:
+            raise ConfigValidationError(
+                f"`verification_profiles[{raw_name!r}]` must be a non-empty list of argv strings."
+            )
+        argv: list[str] = []
+        for token in raw_argv:
+            if not isinstance(token, str) or not token.strip():
+                raise ConfigValidationError(
+                    f"`verification_profiles[{raw_name!r}]` must contain only non-empty strings."
+                )
+            argv.append(token)
+        profiles.append((name, tuple(argv)))
+    return tuple(profiles)

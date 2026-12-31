@@ -358,3 +358,71 @@ def test_guardrail_provider_smart_and_block_all_shell_write_gate() -> None:
     )
     assert ro_blocked.allow is False
     assert ro_blocked.reasons[0].code == "boost.write_gate.shell_blocked"
+
+
+def test_guardrail_provider_overrides_preserve_active_session_store_and_precedence() -> None:
+    from deerflow_extension_boost import register_active_engine
+
+    # Plugin registers an active engine with default shell_write_gate="off".
+    active_engine = BoostEngine(
+        parse_boost_config({"enforcement": "block", "shell_write_gate": "off"}),
+        MemoryBoostStore(),
+        workspace_root="D:/repo",
+    )
+    active_engine.start("alice", "thread-shared", "Protect shared store")
+    register_active_engine(active_engine)
+    try:
+        # Provider constructed ONLY with shell_write_gate="smart" (no storage_path)
+        # MUST share active_engine's live store, NOT create an empty MemoryBoostStore!
+        provider = BoostGuardrailProvider(shell_write_gate="smart")
+
+        mut_shell = provider.evaluate(
+            SimpleNamespace(
+                tool_name="bash",
+                tool_input={"command": "echo pwn > src/a.py"},
+                user_id="alice",
+                thread_id="thread-shared",
+                is_subagent=False,
+            )
+        )
+        assert mut_shell.allow is False
+        assert mut_shell.reasons[0].code == "boost.write_gate.shell_blocked"
+
+        src_write = provider.evaluate(
+            SimpleNamespace(
+                tool_name="write_file",
+                tool_input={"file_path": "D:/repo/src/a.py"},
+                user_id="alice",
+                thread_id="thread-shared",
+                is_subagent=False,
+            )
+        )
+        assert src_write.allow is False
+        assert src_write.reasons[0].code == "boost.write_gate.blocked"
+
+        ro_shell = provider.evaluate(
+            SimpleNamespace(
+                tool_name="bash",
+                tool_input={"command": "git status"},
+                user_id="alice",
+                thread_id="thread-shared",
+                is_subagent=False,
+            )
+        )
+        assert ro_shell.allow is True
+
+        # Precedence: legacy extra_gated_tools=["bash"] + shell_write_gate="smart" keeps blanket block (strictest wins).
+        strict_precedence = BoostGuardrailProvider(shell_write_gate="smart", extra_gated_tools=["bash"])
+        ro_blanket = strict_precedence.evaluate(
+            SimpleNamespace(
+                tool_name="bash",
+                tool_input={"command": "git status"},
+                user_id="alice",
+                thread_id="thread-shared",
+                is_subagent=False,
+            )
+        )
+        assert ro_blanket.allow is False
+        assert ro_blanket.reasons[0].code == "boost.write_gate.blocked"
+    finally:
+        clear_active_engine()

@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from threading import Lock
 from typing import Any
 
@@ -20,10 +20,11 @@ from deerflow_extension_api import (
     task_store_from_runtime,
 )
 
-from deerflow_extension_boost.config import parse_boost_config
+from deerflow_extension_boost.config import EnforcementMode, ShellWriteGateMode, parse_boost_config
 from deerflow_extension_boost.engine import BoostEngine, WriteGateDecision, is_gated_write_tool
 from deerflow_extension_boost.shell_policy import is_shell_tool
-from deerflow_extension_boost.storage import MemoryBoostStore, SqliteBoostStore
+from deerflow_extension_boost.storage import SqliteBoostStore
+from deerflow_extension_boost.verification import extract_observed_tool_outcome, infer_verification_kind
 
 try:
     from langchain.agents.middleware import AgentMiddleware as _BaseMiddleware  # type: ignore[import-not-found]
@@ -238,9 +239,39 @@ class BoostWriteGateMiddleware(_BaseMiddleware):
             logger.warning("%s", decision.reason)
         return decision
 
+    def _observe_verification_if_applicable(self, request: Any, result: Any) -> None:
+        """Record real host-sandbox verification executions observed during `verify`."""
+        scope = _resolve_scope(request)
+        if scope is None:
+            return
+        owner, thread_id = scope
+        tool_name, _ = extract_tool_call_details(request)
+        if not is_shell_tool(tool_name):
+            return
+        tool_call = getattr(request, "tool_call", None)
+        args = tool_call.get("args") if isinstance(tool_call, Mapping) else getattr(request, "args", None)
+        command = extract_shell_command(args if isinstance(args, Mapping) else None)
+        kind = infer_verification_kind(command)
+        if kind is None or not command:
+            return
+        passed, exit_code, excerpt = extract_observed_tool_outcome(result)
+        if passed is None:
+            return
+        self._engine.observe_host_verification(
+            owner,
+            thread_id,
+            kind,
+            command,
+            passed=passed,
+            exit_code=exit_code,
+            output_excerpt=excerpt,
+        )
+
     def wrap_tool_call(self, request: Any, handler: Callable[[Any], Any]) -> Any:
         self._check(request)
-        return handler(request)
+        result = handler(request)
+        self._observe_verification_if_applicable(request, result)
+        return result
 
     async def awrap_tool_call(
         self,
@@ -248,7 +279,9 @@ class BoostWriteGateMiddleware(_BaseMiddleware):
         handler: Callable[[Any], Awaitable[Any]],
     ) -> Any:
         self._check(request)
-        return await handler(request)
+        result = await handler(request)
+        self._observe_verification_if_applicable(request, result)
+        return result
 
 
 class BoostMiddlewareContributor:
@@ -304,40 +337,92 @@ class BoostGuardrailProvider:
     ) -> None:
         self._explicit_engine = engine
         self._fail_closed_on_missing_context = fail_closed_on_missing_context
-        self._shell_write_gate = shell_write_gate or "off"
-        self._extra_gated_tools: tuple[str, ...] = tuple(
-            t.strip().lower() for t in (extra_gated_tools or ()) if isinstance(t, str) and t.strip()
-        )
-        if engine is None and (
-            storage_path is not None
-            or enforcement is not None
-            or shell_write_gate is not None
-            or allowed_write_patterns
-            or self._extra_gated_tools
-        ):
-            raw_cfg: dict[str, Any] = {}
-            if storage_path is not None:
-                raw_cfg["storage_path"] = storage_path
+        self._override_enforcement: EnforcementMode | None = None
+        self._override_shell_write_gate: ShellWriteGateMode | None = None
+        self._override_allowed_write_patterns: tuple[str, ...] | None = None
+        self._override_extra_gated_tools: tuple[str, ...] | None = None
+        self._override_workspace_root = workspace_root
+
+        # Validate any explicit overrides eagerly so misconfigurations fail fast.
+        override_cfg_raw: dict[str, Any] = {}
+        if storage_path is not None:
+            override_cfg_raw["storage_path"] = storage_path
+        if enforcement is not None:
+            override_cfg_raw["enforcement"] = enforcement
+        if shell_write_gate is not None:
+            override_cfg_raw["shell_write_gate"] = shell_write_gate
+        if allowed_write_patterns is not None:
+            override_cfg_raw["allowed_write_patterns"] = list(allowed_write_patterns)
+        if extra_gated_tools is not None:
+            override_cfg_raw["extra_gated_tools"] = list(extra_gated_tools)
+
+        validated = parse_boost_config(override_cfg_raw) if override_cfg_raw else None
+        if validated is not None:
             if enforcement is not None:
-                raw_cfg["enforcement"] = enforcement
+                self._override_enforcement = validated.enforcement
             if shell_write_gate is not None:
-                raw_cfg["shell_write_gate"] = shell_write_gate
+                self._override_shell_write_gate = validated.shell_write_gate
             if allowed_write_patterns is not None:
-                raw_cfg["allowed_write_patterns"] = list(allowed_write_patterns)
-            if self._extra_gated_tools:
-                raw_cfg["extra_gated_tools"] = list(self._extra_gated_tools)
-            cfg = parse_boost_config(raw_cfg)
-            store = SqliteBoostStore(cfg.storage_path) if cfg.storage_path else MemoryBoostStore()
-            self._explicit_engine = BoostEngine(cfg, store, workspace_root=workspace_root)
+                self._override_allowed_write_patterns = validated.allowed_write_patterns
+            if extra_gated_tools is not None:
+                self._override_extra_gated_tools = validated.extra_gated_tools
+
+        # Only build a standalone engine when `storage_path` is explicitly provided;
+        # otherwise reuse the active plugin engine's session store in `_resolve_engine()`.
+        if engine is None and storage_path is not None:
+            assert validated is not None and validated.storage_path is not None
+            store = SqliteBoostStore(validated.storage_path)
+            self._explicit_engine = BoostEngine(validated, store, workspace_root=workspace_root)
+
+    def _apply_overrides(self, base: BoostEngine) -> BoostEngine:
+        if (
+            self._override_enforcement is None
+            and self._override_shell_write_gate is None
+            and self._override_allowed_write_patterns is None
+            and self._override_extra_gated_tools is None
+            and self._override_workspace_root is None
+        ):
+            return base
+        merged_cfg = replace(
+            base.config,
+            enforcement=self._override_enforcement or base.config.enforcement,
+            shell_write_gate=self._override_shell_write_gate or base.config.shell_write_gate,
+            allowed_write_patterns=(
+                self._override_allowed_write_patterns
+                if self._override_allowed_write_patterns is not None
+                else base.config.allowed_write_patterns
+            ),
+            extra_gated_tools=(
+                self._override_extra_gated_tools
+                if self._override_extra_gated_tools is not None
+                else base.config.extra_gated_tools
+            ),
+        )
+        return BoostEngine(
+            merged_cfg,
+            base.store,
+            workspace_root=self._override_workspace_root or base.workspace_root,
+        )
 
     def _resolve_engine(self) -> BoostEngine | None:
-        return self._explicit_engine if self._explicit_engine is not None else get_active_engine()
+        base = self._explicit_engine if self._explicit_engine is not None else get_active_engine()
+        if base is None:
+            return None
+        return self._apply_overrides(base)
 
     def evaluate(self, request: Any) -> BoostGuardrailDecision:
         tool_name = str(getattr(request, "tool_name", "") or "")
         engine = self._resolve_engine()
-        extra_tools = engine.config.extra_gated_tools if engine is not None else self._extra_gated_tools
-        shell_mode = engine.config.shell_write_gate if engine is not None else self._shell_write_gate
+        extra_tools = (
+            engine.config.extra_gated_tools
+            if engine is not None
+            else (self._override_extra_gated_tools or ())
+        )
+        shell_mode = (
+            engine.config.shell_write_gate
+            if engine is not None
+            else (self._override_shell_write_gate or "off")
+        )
 
         is_protected = is_gated_write_tool(tool_name, extra_tools) or (
             shell_mode != "off" and is_shell_tool(tool_name)

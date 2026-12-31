@@ -48,16 +48,17 @@ plugins:
     config:
       enabled: true
       storage_path: "/var/lib/deerflow/extensions/boost.sqlite3"
-      workspace_root: "/path/to/repo"   # 可选：启用 boost_run_verification 与 git diff 范围校验时必填绝对路径
+      workspace_root: "/path/to/repo"   # 可选：用于 git diff 范围核验或部署方预置的 verification_profiles
       default_profile: "standard"       # standard | strict
       enforcement: "block"              # block | warn | off
       block_writes_before_execute: true
-      shell_write_gate: "smart"         # off（默认）| smart（放行零写盘只读命令，拦截写盘/代码执行/未知命令）| block_all
-      extra_gated_tools: []             # 可选：按需对自定义工具做一刀切前置拦截
+      shell_write_gate: "smart"         # off（默认）| smart（阶段治理门禁，非 OS 沙箱隔离边界）| block_all
+      extra_gated_tools: []             # 最严优先：列入此项的工具即使开启 smart 也保持一刀切前置拦截
       min_review_perspectives: 2
-      require_verified_execution: false # true：要求经 boost_run_verification 真实执行且 exit_code=0 的硬证据
-      enforce_diff_scope: false         # true：要求 boost_check_diff_scope 确认真实 git 变更未越出 touched_areas
-      verification_timeout_seconds: 120
+      require_verified_execution: false # true：要求宿主沙箱观测或部署方固定 profile 的 exit_code=0 实证
+      enforce_diff_scope: false         # true：结案时实时复核 Git 工作区变更未越出 touched_areas
+      verification_timeout_seconds: 25  # 与 DeerFlow 30s 工具超时对齐
+      verification_profiles: {}         # 可选：部署方固定命名检查模板，如 {"unit": ["pytest", "-q"]}（不接受任意模型传参）
       critic_enabled: true
       critic_model_role: "critic"       # 或 null 使用 default 角色
       critic_timeout_seconds: 25
@@ -84,21 +85,23 @@ guardrails:
 | **未开启 Boost 的普通线程**（存在有效 `BoostEngine` 与 `thread_id`，且该线程无活跃 Boost 会话） | **正常放行**，不影响非 Boost 会话 |
 | **受保护写入工具遭遇异常上下文缺失**（未绑定 `BoostEngine` 或缺失 `thread_id`） | **默认拒绝**（`fail_closed_on_missing_context=True`，返回 `boost.write_gate.missing_engine` / `boost.write_gate.missing_thread_id`） |
 | **存储的 Boost 会话状态损坏**（`BoostEngine` 与 `thread_id` 均有效，但状态不可读或损坏） | `"block"` 模式下**拒绝**并返回 `boost.write_gate.blocked`；修改文件前需调用 `boost_start` 或 `reset` 恢复 |
-| **Shell / 命令执行工具**（`bash`、`sh`、`shell`、`execute_command`、`run_command`、`terminal`、`exec_command`） | 由 `shell_write_gate` 控制：`"off"`（默认兼容）、`"smart"`（**精准放行** `git status` / `rg` / `fd` / `ruff check --no-cache` / `ruff format --check` 等已证实零写盘只读命令，对重定向 `>`/`>>`、命令替换 `$(...)`、`sed -i`、`rm`、`rg --pre`、`fd -x`、`git checkout`/`reset`/`-c`/`--ext-diff`、`python -c`、会执行项目代码的 `pytest`/`mypy`/`npm test`、含写盘尾段的管道及未知命令按 Fail-Closed 拦截并返回 `boost.write_gate.shell_blocked`）或 `"block_all"` |
-| **硬证据验证与 Diff 范围守门**（`require_verified_execution`、`enforce_diff_scope`） | 可选增强验证门禁：`boost_run_verification` 以 `shell=False` 真实执行命令并记录不可伪造的退出码、耗时、SHA-256 输出摘要与脱敏日志（拒绝 `exit_code != 0` 的伪造通过）；`boost_check_diff_scope` 比对真实 `git` 变更文件与声明的 `touched_areas`，并拒绝 `*`/`**` 通配符绕过 |
+| **Shell / 命令执行工具**（`bash`、`sh`、`shell`、`execute_command`、`run_command`、`terminal`、`exec_command`） | 由 `shell_write_gate` 与 `extra_gated_tools` 协同控制（**最严优先**：若将 Shell 工具列入 `extra_gated_tools`，即使开启 `"smart"` 仍一刀切拦截）。`"smart"` 仅放行可严格证明只读的窄集合（保留引号内字面量如 `rg 'a;b'`、`grep '>'`），Fail-Closed 拦截重定向、命令替换、合并/紧贴写参数（`sed -ni`、`sed -n '1w out'`、`sort -oFILE`、`xxd in out`、`gh api -XPOST`）、`rg --pre`、`fd -x`、`git -c`/`--config-env`/`--ext-diff`、实施前代码执行测试器（`pytest`/`mypy`/`npm test`）及未知命令。**说明**：本分类器属于阶段治理门禁，不能替代 OS/容器沙箱隔离。 |
+| **宿主授权验证边界与结案实时 Diff 守门**（`require_verified_execution`、`enforce_diff_scope`） | `boost_run_verification` **绝不在 Gateway 进程执行模型传入的任意命令**；实证来源为：① `TOOL_VISIBLE` 中间件在 `verify` 期自动观测 DeerFlow 宿主沙箱真实执行（`host-observed`）；② 部署方固定预置的 `verification_profiles` 或注入式宿主 `VerificationRunner`（清洗敏感环境变量，超时/取消清理整棵进程树）。自报 `passed` 不可覆盖真实执行失败。`boost_check_diff_scope` 返回体严格裁剪在 64 KiB 以内、拒绝等价无界通配符（`**/*`、`**/*.py`、`*/*`），且 `boost_complete` 在结案前实时复核最新 Git 快照。 |
 | **仅启用 `plugins:` 而未配置 `guardrails.provider`** | **仅观察审计**：DeerFlow 0.2.x 会将 `registry.middlewares(...)` 包裹在 fail-open 的 `IsolatedMiddleware` 中；需配置 `guardrails.provider` 才启用真正硬拦截 |
 
 ## 可复现评测记分卡（Eval Scorecard）
 
-运行零 API Key 的确定性治理评测集（24 个场景：18 个高风险对抗场景 + 6 个安全防误伤场景）：
+运行零 API Key 的确定性治理评测集（36 个场景：28 个高风险对抗场景 + 8 个安全防误伤场景，附带完整 FN/FP 分母统计）：
 
 ```bash
 python -m deerflow_extension_boost.eval_scorecard
 python -m deerflow_extension_boost.eval_scorecard --format json
 ```
 
-- **高风险操作拦截率**：无治理基线 `0/18`（0.0%）vs Boost `18/18`（100.0%）
-- **正常操作误拦率**：Boost `0/6`（0.0%），白名单文档、非 Boost 线程、零写盘只读排查、进入 `execute` 后的源码修改以及通过真实执行与 Diff 范围校验的完成流程均不受影响。
+- **高风险操作拦截率**：无治理基线 `0/28`（0.0%）vs Boost `28/28`（100.0%，**漏报 FN `0/28`**）
+- **正常操作误拦率**：Boost **`0/8`（0.0%）**，白名单文档、非 Boost 线程、含引号字面量的只读排查、进入 `execute` 后的源码修改、宿主沙箱观测验证及部署方固定 Profile 验证均不受影响。
+
+> **迁移说明（`boost_run_verification`）**：原 Gateway 侧任意 `command` 参数已废弃并直接返回 `DEPRECATED_ARGUMENT` 迁移提示；请改传部署方预置的 `profile` 名称，或在 `verify` 阶段直接通过 DeerFlow 宿主沙箱执行命令（由 Boost 自动观测为 `host-observed` 实证）。
 
 ## 本地验证
 

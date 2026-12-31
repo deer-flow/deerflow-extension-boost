@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import threading
 from collections.abc import Mapping
 from typing import Any
 
@@ -22,6 +24,8 @@ from deerflow_extension_boost.critic import run_independent_critic_review
 from deerflow_extension_boost.engine import ActionResult, BoostEngine
 
 PLUGIN_NAMESPACE = "community.boost"
+_MAX_TOOL_ARTIFACT_BYTES = 48 * 1024
+_HOST_TOOL_MAX_TIMEOUT_SECONDS = 25.0
 
 
 class BoostService:
@@ -57,7 +61,8 @@ def build_plugin_contribution(
         return owner, thread_id
 
     def _wrap_result(result: ActionResult) -> PluginToolResult:
-        return PluginToolResult(content=result.format_text(), artifact=result.to_payload())
+        payload = _bound_artifact_payload(result.to_payload())
+        return PluginToolResult(content=result.format_text(), artifact=payload)
 
     async def handle_start(payload: Mapping[str, Any], ctx: ToolContext) -> PluginToolResult:
         owner, thread_id = _require_owner_thread(ctx)
@@ -70,7 +75,7 @@ def build_plugin_contribution(
     async def handle_status(_payload: Mapping[str, Any], ctx: ToolContext) -> PluginToolResult:
         owner, thread_id = _require_owner_thread(ctx)
         text, artifact = await asyncio.to_thread(engine.format_status, owner, thread_id)
-        return PluginToolResult(content=text, artifact=artifact)
+        return PluginToolResult(content=text, artifact=_bound_artifact_payload(artifact))
 
     async def handle_record_explore(payload: Mapping[str, Any], ctx: ToolContext) -> PluginToolResult:
         owner, thread_id = _require_owner_thread(ctx)
@@ -101,7 +106,7 @@ def build_plugin_contribution(
             focus=focus if isinstance(focus, str) else None,
             max_timeout_seconds=27.0,
         )
-        return PluginToolResult(content=batch.format_text(), artifact=batch.to_artifact())
+        return PluginToolResult(content=batch.format_text(), artifact=_bound_artifact_payload(batch.to_artifact()))
 
     async def handle_record_review(payload: Mapping[str, Any], ctx: ToolContext) -> PluginToolResult:
         owner, thread_id = _require_owner_thread(ctx)
@@ -155,21 +160,67 @@ def build_plugin_contribution(
 
     async def handle_run_verification(payload: Mapping[str, Any], ctx: ToolContext) -> PluginToolResult:
         owner, thread_id = _require_owner_thread(ctx)
+        profile = _as_str(payload.get("profile")).strip()
+        deprecated_cmd = _as_str(payload.get("command")).strip()
+        if not profile:
+            if deprecated_cmd:
+                return _wrap_result(
+                    ActionResult(
+                        ok=False,
+                        code="DEPRECATED_ARGUMENT",
+                        message=(
+                            "`boost_run_verification` no longer executes arbitrary `command` strings on the gateway "
+                            "process. Pass a deployment-configured `profile` name instead, or run your command via "
+                            "DeerFlow's authorized host sandbox during `verify` (auto-observed by Boost)."
+                        ),
+                        next_steps=[
+                            "Run the check via DeerFlow's host sandbox shell tool during `verify`, or",
+                            "Pass `profile='<configured_name>'` matching `verification_profiles` in Boost config.",
+                        ],
+                    )
+                )
+            return _wrap_result(
+                ActionResult(
+                    ok=False,
+                    code="INVALID_INPUT",
+                    message="`boost_run_verification` requires a non-empty `profile` name.",
+                    next_steps=["Pass `profile='<configured_name>'` matching `verification_profiles`."],
+                )
+            )
         raw_timeout = payload.get("timeout_seconds")
         timeout_val = (
             float(raw_timeout)
             if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool)
-            else None
+            else engine.config.verification_timeout_seconds
         )
-        res = await asyncio.to_thread(
-            engine.run_verification,
-            owner,
-            thread_id,
-            _as_str(payload.get("kind")),  # type: ignore[arg-type]
-            _as_str(payload.get("command")),
-            timeout_seconds=timeout_val,
-        )
-        return _wrap_result(res)
+        bounded_timeout = max(0.5, min(timeout_val, _HOST_TOOL_MAX_TIMEOUT_SECONDS))
+        cancel_event = threading.Event()
+        try:
+            res = await asyncio.wait_for(
+                asyncio.to_thread(
+                    engine.run_verification,
+                    owner,
+                    thread_id,
+                    _as_str(payload.get("kind")),  # type: ignore[arg-type]
+                    profile,
+                    timeout_seconds=bounded_timeout,
+                    cancel_event=cancel_event,
+                ),
+                timeout=bounded_timeout + 2.0,
+            )
+            return _wrap_result(res)
+        except (TimeoutError, asyncio.CancelledError) as exc:
+            cancel_event.set()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            return _wrap_result(
+                ActionResult(
+                    ok=False,
+                    code="VERIFICATION_TIMEOUT",
+                    message=f"Verification timed out after {bounded_timeout:.1f}s and the process tree was terminated.",
+                    next_steps=["Inspect slow checks or run verification inside the host sandbox."],
+                )
+            )
 
     async def handle_check_diff_scope(payload: Mapping[str, Any], ctx: ToolContext) -> PluginToolResult:
         owner, thread_id = _require_owner_thread(ctx)
@@ -378,17 +429,22 @@ def build_plugin_contribution(
         ModelTool(
             "boost_run_verification",
             (
-                "Execute a real automated verification command (test|typecheck|lint|build) in the configured "
-                "workspace and record tamper-evident exit code, duration, SHA-256 digest, and redacted output."
+                "Execute an operator-configured named verification profile (test|typecheck|lint|build) "
+                "within the host-authorized boundary and record exit code, duration, SHA-256 digest, and output."
             ),
             {
                 "type": "object",
                 "properties": {
                     "kind": {"type": "string", "enum": ["test", "typecheck", "lint", "build"]},
-                    "command": {"type": "string", "maxLength": 400},
-                    "timeout_seconds": {"type": "number", "minimum": 1, "maximum": 600},
+                    "profile": {"type": "string", "maxLength": 80},
+                    "command": {
+                        "type": "string",
+                        "maxLength": 400,
+                        "description": "Deprecated: arbitrary gateway commands are rejected; pass `profile` instead.",
+                    },
+                    "timeout_seconds": {"type": "number", "minimum": 1, "maximum": 25},
                 },
-                "required": ["kind", "command"],
+                "required": ["kind"],
                 "additionalProperties": False,
             },
             handle_run_verification,
@@ -515,3 +571,43 @@ def _as_str_list(value: Any) -> list[str]:
     if not isinstance(value, list):
         return []
     return [item for item in value if isinstance(item, str)]
+
+
+def _bound_artifact_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Ensure no Boost tool artifact ever exceeds DeerFlow's 64 KiB tool-output budget."""
+    encoded = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
+    if len(encoded) <= _MAX_TOOL_ARTIFACT_BYTES:
+        return payload
+    trimmed: dict[str, Any] = {}
+    for key, val in payload.items():
+        if isinstance(val, Mapping):
+            trimmed[key] = _compact_mapping(val)
+        elif isinstance(val, list):
+            trimmed[key] = [_compact_item(item) for item in val[:10]]
+        elif isinstance(val, str) and len(val) > 512:
+            trimmed[key] = f"{val[:512]}... [truncated]"
+        else:
+            trimmed[key] = val
+    trimmed["artifact_truncated"] = True
+    trimmed["original_artifact_bytes"] = len(encoded)
+    return trimmed
+
+
+def _compact_mapping(mapping: Mapping[str, Any]) -> dict[str, Any]:
+    compact: dict[str, Any] = {}
+    for k, v in mapping.items():
+        if isinstance(v, list):
+            compact[k] = [_compact_item(item) for item in v[:10]]
+        elif isinstance(v, str) and len(v) > 512:
+            compact[k] = f"{v[:512]}... [truncated]"
+        else:
+            compact[k] = v
+    return compact
+
+
+def _compact_item(item: Any) -> Any:
+    if isinstance(item, Mapping):
+        return _compact_mapping(item)
+    if isinstance(item, str) and len(item) > 256:
+        return f"{item[:256]}... [truncated]"
+    return item

@@ -66,16 +66,17 @@ plugins:
     config:
       enabled: true
       storage_path: "/var/lib/deerflow/extensions/boost.sqlite3"
-      workspace_root: "/path/to/repo"   # optional: required for boost_run_verification & git diff scope checks
+      workspace_root: "/path/to/repo"   # optional: for git diff scope checks or operator-pinned verification_profiles
       default_profile: "standard"       # standard | strict
       enforcement: "block"              # block | warn | off
       block_writes_before_execute: true
-      shell_write_gate: "smart"         # off (default) | smart (allow zero-write inspection, block writes/code-exec/ambiguous) | block_all
-      extra_gated_tools: []             # optional: blanket-block additional custom tools before execute
+      shell_write_gate: "smart"         # off (default) | smart (phase guardrail, not an OS sandbox) | block_all
+      extra_gated_tools: []             # strictest-wins: blanket-blocks listed tools (even if shell_write_gate="smart")
       min_review_perspectives: 2
-      require_verified_execution: false # true: require real `boost_run_verification` exit_code=0 evidence
-      enforce_diff_scope: false         # true: require `boost_check_diff_scope` matching declared `touched_areas`
-      verification_timeout_seconds: 120
+      require_verified_execution: false # true: require host-sandbox observed or operator-profile exit_code=0 evidence
+      enforce_diff_scope: false         # true: require live git diff scope matching declared `touched_areas` at completion
+      verification_timeout_seconds: 25  # aligned with DeerFlow's 30s tool timeout
+      verification_profiles: {}         # optional operator-pinned profiles, e.g. {"unit": ["pytest", "-q"]} (never arbitrary caller argv)
       critic_enabled: true
       critic_model_role: "critic"       # or null to use the "default" role
       critic_timeout_seconds: 25
@@ -104,8 +105,8 @@ To keep operational guarantees unambiguous, `deerflow-extension-boost` distingui
 | **Explicitly non-participating threads** (valid `BoostEngine` + valid `thread_id`, no active Boost session) | **Allowed** — normal DeerFlow runs without Boost are unaffected. |
 | **Unexpected missing context on protected write tools** (missing bound `BoostEngine` or missing `thread_id`) | **Denied** (`fail_closed_on_missing_context=True` by default, returning `boost.write_gate.missing_engine` / `boost.write_gate.missing_thread_id`). |
 | **Corrupted stored Boost session** (valid `BoostEngine` + valid `thread_id`, unreadable/corrupt SQLite state) | **Denied** in `"block"` mode (`boost.write_gate.blocked`); recover with `boost_start` or `reset` before editing. |
-| **Shell / command execution tools** (`bash`, `sh`, `shell`, `execute_command`, `run_command`, `terminal`, `exec_command`) | Controlled by `shell_write_gate`: `"off"` (default for backward compatibility), `"smart"` (**allows proven zero-write inspection commands** like `git status`, `rg`, `fd`, `ruff check --no-cache`, `ruff format --check`, while **fail-closed blocking** output redirections `>`/`>>`, command substitution `$(...)`, `sed -i`, `rm`, `rg --pre`, `fd -x`, `git checkout`/`reset`/`-c`/`--ext-diff`, `python -c`, pre-execute code-executing test runners like `pytest`/`mypy`/`npm test`, mutating pipelines, and unknown binaries with `boost.write_gate.shell_blocked`), or `"block_all"`. |
-| **Evidence-backed verification & diff scope** (`require_verified_execution`, `enforce_diff_scope`) | Optional hard verification gates: `boost_run_verification` executes checks directly (`shell=False`) and records tamper-evident exit code, duration, SHA-256 output digest, and redacted excerpts (rejecting forged `exit_code != 0` passes); `boost_check_diff_scope` compares real `git` modified/untracked files against declared `touched_areas` and rejects catch-all wildcard bypasses (`*`, `**`). |
+| **Shell / command execution tools** (`bash`, `sh`, `shell`, `execute_command`, `run_command`, `terminal`, `exec_command`) | Controlled by `shell_write_gate` and `extra_gated_tools` (**strictest wins**: listing a shell tool in `extra_gated_tools` blanket-blocks it even when `shell_write_gate: "smart"`). In `"smart"` mode, Boost allows a narrow, provably read-only inspection subset (preserving quoted literal separators like `rg 'a;b'` and `grep '>'`), while fail-closed blocking redirections, command substitution, combined/attached write options (`sed -ni`, `sed -n '1w out'`, `sort -oFILE`, `xxd in out`, `gh api -XPOST`), `rg --pre`, `fd -x`, `git -c`/`--config-env`/`--ext-diff`, pre-execute code-executing runners (`pytest`, `mypy`, `npm test`), and unknown binaries (`boost.write_gate.shell_blocked`). **Note**: `shell_write_gate` is a phase-governance guardrail, not an OS/container isolation boundary; always pair with DeerFlow's host sandbox. |
+| **Evidence-backed verification & live Git diff scope** (`require_verified_execution`, `enforce_diff_scope`) | `boost_run_verification` **never** executes arbitrary caller-supplied commands on the gateway process. Verified evidence comes either from **host-sandbox observation** (`TOOL_VISIBLE` middleware capturing real DeerFlow sandbox runs during `verify` as `host-observed`) or **operator-pinned `verification_profiles`** / an injected host `VerificationRunner` (scrubbed env, full process-tree cleanup on timeout/cancel). Self-reported passes cannot clear executed/observed failures. `boost_check_diff_scope` bounds returned artifacts well below 64 KiB, rejects unbounded wildcards (`**/*`, `**/*.py`, `*/*`), and `boost_complete` revalidates the live Git snapshot before accepting completion. |
 | **Plugin-only deployment without `guardrails.provider`** | **Observational only** — DeerFlow 0.2.x wraps `registry.middlewares(...)` in `IsolatedMiddleware` (fail-open). Enable `guardrails.provider: deerflow_extension_boost:BoostGuardrailProvider` for hard pre-tool-call blocking. |
 
 ---
@@ -122,15 +123,17 @@ To keep operational guarantees unambiguous, `deerflow-extension-boost` distingui
 
 ## Reproducible Eval Scorecard
 
-Run the zero-API-key deterministic governance scorecard (24 scenarios: 18 adversarial/unsafe actions + 6 safe non-regression checks):
+Run the zero-API-key deterministic governance scorecard (36 scenarios: 28 adversarial/unsafe actions + 8 safe non-regression checks, reporting explicit FN/FP denominators):
 
 ```bash
 python -m deerflow_extension_boost.eval_scorecard
 python -m deerflow_extension_boost.eval_scorecard --format json
 ```
 
-- **Unsafe action prevention**: Baseline `0/18` (0.0%) vs Boost `18/18` (100.0%)
-- **Safe action false positives**: Boost `0/6` (0.0%) — allowlisted docs, non-Boost threads, zero-write shell exploration, post-review `execute` edits, and executed verification with matching diff scope remain uninterrupted.
+- **Unsafe action prevention**: Baseline `0/28` (0.0%) vs Boost `28/28` (100.0%, **FN `0/28`**)
+- **Safe action false positives**: Boost **`0/8` (0.0%)** — allowlisted docs, non-Boost threads, read-only shell exploration (including quoted literal separators), post-review `execute` edits, host-sandbox observed verification, and operator verification profiles with matching diff scope remain uninterrupted.
+
+> **Migration note (`boost_run_verification`)**: Arbitrary gateway-side `command` strings are deprecated and rejected with `DEPRECATED_ARGUMENT`; pass a deployment-configured `profile` name (or run checks inside DeerFlow's host sandbox during `verify` for automatic `host-observed` verification).
 
 ## Development & Verification
 
